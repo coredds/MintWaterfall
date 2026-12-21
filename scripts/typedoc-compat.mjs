@@ -3,7 +3,7 @@
 // Remove this preload once TypeDoc supports minimatch 11.
 const { Minimatch } = await import(import.meta.resolve("minimatch", import.meta.resolve("typedoc")));
 if (!Minimatch.prototype.matchOne) {
-  Minimatch.prototype.matchOne = function (parts, _row, partial) {
-    return this.match(parts.join("/"), partial);
-  };
+    Minimatch.prototype.matchOne = function (parts, _row, partial) {
+        return this.match(parts.join("/"), partial);
+    };
 }
