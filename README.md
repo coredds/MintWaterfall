@@ -18,6 +18,8 @@ npm install mintwaterfall d3
 # TypeScript users: npm install -D @types/d3
 ```
 
+Upgrading from 2.x? [Review the 3.0 migration notes](CHANGELOG.md#upgrading-from-2x) for the new `VarianceAnalysis.pValue` field, chart validation, local dates and prediction intervals.
+
 Use ESM imports on Node.js 18 and later. From CommonJS, use `await import("mintwaterfall")` inside an async function. Both entry points load D3 as an ES module, so synchronous `require()` needs [Node.js support for loading ESM](https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require). Node enables this by default from 20.19 on the 20.x line, 22.12 on the 22.x line and 23.0 onward.
 
 Script tag (UMD, exposes `window.MintWaterfall`):

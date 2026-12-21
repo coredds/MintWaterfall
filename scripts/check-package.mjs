@@ -2,7 +2,7 @@
 // npm pack → install into a clean temp project → type-check (nodenext + bundler) → load via ESM and CJS.
 // Run after `npm run build`. Usage: node scripts/check-package.mjs
 import { execFileSync, execSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,16 +30,20 @@ try {
     const tarball = readdirSync(dir).find(f => f.endsWith(".tgz"));
     writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "consumer", private: true, type: "module" }));
     run(`npm install --no-audit --no-fund "${join(dir, tarball)}" d3@7 @types/d3@7 typescript@5`);
+    const { version } = JSON.parse(readFileSync(join(dir, "node_modules", "mintwaterfall", "package.json"), "utf8"));
 
     writeFileSync(
         join(dir, "consumer.ts"),
         [
-            'import { waterfallChart, themes, createStatisticalSystem, type ChartData } from "mintwaterfall";',
+            'import { waterfallChart, themes, createStatisticalSystem, version, type ChartData, type VarianceAnalysis } from "mintwaterfall";',
             'import { createHierarchicalLayout, createZoomSystem, createVirtualWaterfallRenderer, type VirtualScrollConfig } from "mintwaterfall/experimental";',
             'const data: ChartData[] = [{ label: "A", stacks: [{ value: 1 }] }, { label: "S", subtotal: true }];',
             'const chart = waterfallChart().width(400).showTotal(true).on("barClick", (_e, d) => console.log(d));',
             "const width: number = chart.width();",
             "const background: string = themes.dark.background;",
+            `const packageVersion: ${JSON.stringify(version)} = version;`,
+            "const analysis: VarianceAnalysis = createStatisticalSystem().analyzeVariance([]);",
+            "const probability: number | null = analysis.pValue;",
             "const config: VirtualScrollConfig = { containerHeight: 240, itemHeight: 24, overscan: 1, threshold: 100 };",
             "const virtual = createVirtualWaterfallRenderer(document.body, config);",
             "virtual.render(data);",
@@ -70,6 +74,8 @@ try {
 
     // Run a real operation from each entry point, including the external D3 dependency.
     const verify = `
+        const expectedVersion = ${JSON.stringify(version)};
+        if (main.version !== expectedVersion) throw new Error("Expected " + expectedVersion + ", loaded " + main.version);
         if (typeof main.waterfallChart !== "function" || typeof extra.createZoomSystem !== "function" ||
             typeof extra.createVirtualWaterfallRenderer !== "function") throw new Error("Missing public exports");
         const summary = main.createStatisticalSystem().calculateSummary([1, 2, 3]);

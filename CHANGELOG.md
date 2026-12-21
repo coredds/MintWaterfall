@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-21
+
+### Upgrading from 2.x
+
+- Add `pValue: null` to stored `VarianceAnalysis` results and TypeScript fixtures when the probability is unknown. Treat `significance: "insufficient data"` separately from `"not significant"`. A missing test result provides no evidence about significance.
+- Check that each bar label is unique and differs from the generated total label when totals are enabled. On a time axis, use distinct timestamps. Combine duplicate categories or give them distinct labels before rendering. Invalid updates clear the chart.
+- Supply finite segment values and validate dates before grouping. For a particular instant, include the time and UTC offset. A date such as `2026-01-01` now means January 1 in the local calendar.
+- Check `forecast.length` before reading projections. Use `rSquared` for goodness of fit. The trend's `confidence` gives the prediction level in percent, or zero when a forecast is unavailable.
+
 ### Added
 
 - The experimental `createVirtualWaterfallRenderer` draws a scrollable horizontal waterfall with running totals, keyboard scrolling, resizing and a `scrollTo` method. The experimental entry point now exports the `VirtualWaterfallDatum`, `VirtualScrollConfig` and `VirtualWaterfallRenderer` types.
