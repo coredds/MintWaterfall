@@ -15,6 +15,8 @@ export {
     createWaterfallSpatialIndex,
     createVirtualWaterfallRenderer,
 } from "./performance.js";
+export type { VirtualScrollConfig, VirtualWaterfallRenderer } from "./performance.js";
+export type { VirtualWaterfallDatum } from "./virtual-waterfall.js";
 
 // Interaction helpers (drag, Voronoi hover, force simulation)
 export {

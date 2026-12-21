@@ -6,10 +6,10 @@
   "collectCoverageFrom": ["src/**/*.ts", "!src/**/*.d.ts"],
   "coverageThreshold": {
     "global": {
-      "statements": 63,
-      "branches": 56,
-      "functions": 62,
-      "lines": 63
+      "statements": 84,
+      "branches": 73,
+      "functions": 87,
+      "lines": 84
     }
   },
   "projects": [
