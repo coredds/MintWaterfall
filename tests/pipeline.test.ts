@@ -50,6 +50,27 @@ describe("createDataProcessor", () => {
         expect(() => dp.validateData([{ label: 123 } as any])).toThrow("must have a string 'label'");
         expect(() => dp.validateData([{ label: "x" } as any])).toThrow("must have an array 'stacks'");
     });
+
+    test.each([Infinity, -Infinity, NaN])("rejects a non-finite stack value (%p) before aggregation", value => {
+        const data = [{ label: "A", stacks: [{ value, label: "Sales", color: "blue" }] }];
+        expect(() => dataProcessor.validateData(data)).toThrow(/value/);
+    });
+
+    test("summarizes more segments than can fit in a single function call", () => {
+        const item = { value: 2, color: "blue", label: "Sales" };
+        const summary = dataProcessor.getDataSummary([
+            { label: "A", stacks: Array(250000).fill(item) },
+            { label: "B", stacks: [{ ...item, value: -8, color: "red" }] },
+        ]);
+        expect(summary).toEqual({
+            totalItems: 2,
+            totalStacks: 250001,
+            valueRange: { min: -8, max: 2 },
+            cumulativeTotal: 499992,
+            stackColors: ["blue", "red"],
+            labels: ["A", "B"],
+        });
+    });
 });
 
 describe("standalone helpers", () => {

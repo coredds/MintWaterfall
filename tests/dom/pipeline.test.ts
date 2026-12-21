@@ -14,6 +14,7 @@ import {
     d3DataUtils,
 } from "../../src/data/pipeline.js";
 import { waterfallChart } from "../../src/chart/chart.js";
+import { createAdvancedDataProcessor } from "../../src/data/advanced.js";
 import * as d3 from "d3";
 
 const values = (rows: Array<{ stacks: Array<{ value: number }> }>) => rows.map(r => r.stacks.map(s => s.value));
@@ -64,6 +65,32 @@ describe("createDataProcessor", () => {
 });
 
 describe("standalone helpers", () => {
+    test("the advanced processor uses the same local calendar for days, weeks and months", () => {
+        const processor = createAdvancedDataProcessor();
+        const rows = [new Date(2026, 2, 1, 23, 45), new Date(2026, 1, 28, 23, 45), new Date(2026, 2, 1, 0, 15)];
+        const periods = (unit: "day" | "week" | "month") =>
+            processor
+                .aggregateByTime(
+                    rows,
+                    d => d,
+                    unit,
+                    items => items.length
+                )
+                .map(row => [row.period, row.count]);
+        expect(periods("day")).toEqual([
+            ["2026-02-28", 1],
+            ["2026-03-01", 2],
+        ]);
+        expect(periods("week")).toEqual([
+            ["2026-02-22", 1],
+            ["2026-03-01", 2],
+        ]);
+        expect(periods("month")).toEqual([
+            ["2026-02", 1],
+            ["2026-03", 2],
+        ]);
+    });
+
     test("createRevenueWaterfall flattens dimensions into labelled rows", () => {
         const out = createRevenueWaterfall(sales, ["region", "product"]);
         expect(labels(out)).toEqual(["N → A", "N → B", "S → A"]);
@@ -84,6 +111,34 @@ describe("standalone helpers", () => {
         expect(values(out)).toEqual([[3], [4]]);
         expect(out[0].label).toMatch(/2024-01/);
         expect(out[1].label).toMatch(/2024-03/);
+    });
+
+    test("calendar dates stay in their local month and periods are chronological", () => {
+        const rows = [
+            { date: "2026-03-01", v: 2 },
+            { date: "2026-01-15", v: 1 },
+            { date: new Date(2026, 2, 1, 12), v: 3 },
+        ];
+        const out = createTemporalWaterfall(rows, "date", "v");
+        expect(labels(out)).toEqual(["2026-01-01", "2026-03-01"]);
+        expect(values(out)).toEqual([[1], [5]]);
+
+        const bars = rows.slice(0, 2).map(row => ({
+            label: String(row.date),
+            stacks: [{ value: row.v, color: "blue", label: "Sales" }],
+        }));
+        const grouped = dataProcessor.aggregateWaterfallByPeriod(bars, "label", d3.timeMonth);
+        expect(labels(grouped)).toEqual(["2026-01-01", "2026-03-01"]);
+        expect(values(grouped)).toEqual([[1], [2]]);
+    });
+
+    test("createTemporalWaterfall rejects impossible calendar dates", () => {
+        expect(() => createTemporalWaterfall([{ date: "2026-02-29", v: 1 }], "date", "v")).toThrow(/invalid date/i);
+    });
+
+    test("period grouping rejects invalid labels instead of using today's date", () => {
+        const bars = [{ label: "bad", stacks: [{ value: 1, color: "blue", label: "Sales" }] }];
+        expect(() => dataProcessor.aggregateWaterfallByPeriod(bars, "label", d3.timeMonth)).toThrow(/invalid date/i);
     });
 
     test("createVarianceWaterfall: actual minus budget, coloured and labelled by sign", () => {
@@ -135,6 +190,42 @@ describe("standalone helpers", () => {
         );
         expect(values(out)).toEqual([[-2], [3]]);
         expect(out[0].stacks[0].label).toBe("Change: −2.00");
+    });
+
+    test("createComparisonWaterfall includes lost categories even when current sales are empty", () => {
+        const previous = [
+            { k: "a", v: 10 },
+            { k: "b", v: -5 },
+        ];
+        const out = createComparisonWaterfall(
+            [],
+            previous,
+            d => d.k,
+            d => d.v
+        );
+        expect(labels(out)).toEqual(["a", "b"]);
+        expect(values(out)).toEqual([[-10], [5]]);
+    });
+
+    test("period comparisons reconcile repeated and missing categories", () => {
+        const current = [
+            { k: "a", v: 9 },
+            { k: "a", v: 3 },
+        ];
+        const previous = [
+            { k: "b", v: 5 },
+            { k: "a", v: 4 },
+            { k: "a", v: 6 },
+        ];
+        const out = createComparisonWaterfall(
+            current,
+            previous,
+            d => d.k,
+            d => d.v
+        );
+        expect(labels(out)).toEqual(["a", "b"]);
+        expect(values(out)).toEqual([[2], [-5]]);
+        expect(d3.sum(out, row => row.stacks[0].value)).toBe(-3);
     });
 
     test("transformTransactionData: one level sums, two levels stack by subcategory", () => {

@@ -134,8 +134,8 @@ export function createRevenueWaterfall(salesData: any[], dimensions: string[], v
 }
 
 /**
- * Aggregate financial data by time periods for waterfall analysis
- * Example: Roll up daily P&L data into monthly waterfall
+ * Aggregate rows into local calendar periods in chronological order.
+ * YYYY-MM-DD strings represent local dates. Invalid dates throw.
  */
 export function createTemporalWaterfall(
     data: any[],
@@ -152,7 +152,7 @@ export function createTemporalWaterfall(
     };
 
     return dataProcessor.aggregateByTime(data, {
-        timeAccessor: d => new Date(d[timeField]),
+        timeAccessor: d => d[timeField],
         valueAccessor: d => d[valueField] || 0,
         interval: timeIntervals[interval],
         aggregation: "sum",
@@ -224,8 +224,8 @@ export function groupWaterfallData<T extends Record<string, any>>(
 }
 
 /**
- * Cross-tabulate two datasets to create comparison waterfall
- * Useful for period-over-period analysis
+ * Compare category totals across periods, treating an absent category as zero.
+ * Keep the current period's order and append previous-only categories.
  */
 export function createComparisonWaterfall<T1, T2>(
     currentPeriod: T1[],
@@ -233,15 +233,13 @@ export function createComparisonWaterfall<T1, T2>(
     categoryAccessor: (item: T1 | T2) => string,
     valueAccessor: (item: T1 | T2) => number
 ): DataItem[] {
-    // Index previous period for fast lookup
-    const prevIndex = d3.index(previousPeriod, categoryAccessor);
+    const totals = (rows: (T1 | T2)[]) => d3.rollup(rows, group => d3.sum(group, valueAccessor), categoryAccessor);
+    const current = totals(currentPeriod);
+    const previous = totals(previousPeriod);
+    const categories = new Set([...current.keys(), ...previous.keys()]);
 
-    return currentPeriod.map(currentItem => {
-        const category = categoryAccessor(currentItem);
-        const currentValue = valueAccessor(currentItem);
-        const prevItem = prevIndex.get(category);
-        const prevValue = prevItem ? valueAccessor(prevItem) : 0;
-        const change = currentValue - prevValue;
+    return Array.from(categories, category => {
+        const change = (current.get(category) ?? 0) - (previous.get(category) ?? 0);
 
         return {
             label: category,
