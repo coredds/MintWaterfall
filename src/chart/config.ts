@@ -1,5 +1,6 @@
 // MintWaterfall Chart Configuration
 import * as d3 from "d3";
+import { parsePeriodDate } from "../data/dates.js";
 
 export interface StackData {
     value: number;
@@ -60,7 +61,9 @@ export interface MarginConfig {
 }
 
 export interface BrushOptions {
+    /** Brush bounds in SVG coordinates. Defaults to the chart's plot area. */
     extent?: [[number, number], [number, number]];
+    /** Width of each resize handle in SVG units. Defaults to D3's 6. */
     handleSize?: number;
     [key: string]: any;
 }
@@ -279,7 +282,7 @@ export interface WaterfallChart {
         format: ChartExportFormat,
         options?: Record<string, any>
     ): Promise<{ blob: Blob; url: string; data: string | Blob; download: () => void }>;
-    /** Remove the tooltip element and detach zoom/brush listeners. */
+    /** Release listeners, observers, scheduled renders and export state. Render again to reuse the chart. */
     destroy(): void;
     (selection: d3.Selection<any, any, any, any>): void;
 }
@@ -400,41 +403,42 @@ export function isBandScale(scale: XScale): scale is d3.ScaleBand<string> {
     return typeof (scale as d3.ScaleBand<string>).bandwidth === "function";
 }
 
-/** Centre x of a bar's label on either scale type. Time labels are parsed as dates. */
-export function getBarCenter(scale: XScale, label: string): number {
-    if (isBandScale(scale)) return (scale(label) ?? 0) + scale.bandwidth() / 2;
-    return scale(new Date(label));
+export interface CategoryLayout {
+    xScale: XScale;
+    barWidth: number;
+    center: (label: string) => number;
+    timeTotalX?: number;
 }
 
-/**
- * Bar width. Band scales use their bandwidth; time scales use the smallest gap between
- * consecutive dates (so bars never overlap), falling back to an even share of the width.
- */
-export function getBarWidth(scale: XScale, labels: string[] | number, totalWidth: number): number {
-    if (isBandScale(scale)) {
-        return scale.bandwidth();
+/** Position the date ticks and all chart layers from the same set of bar centres. */
+export function layoutCategories(data: ProcessedData[], range: [number, number], config: ChartConfig): CategoryLayout {
+    if (config.scaleType !== "time" || config.orientation === "horizontal") {
+        const padding = Math.max(0, Math.min(0.95, config.barPadding));
+        const xScale = d3
+            .scaleBand()
+            .domain(data.map(d => d.label))
+            .range(range)
+            .paddingInner(padding)
+            .paddingOuter(padding / 2);
+        const barWidth = xScale.bandwidth();
+        return { xScale, barWidth, center: label => (xScale(label) ?? 0) + barWidth / 2 };
     }
-    const padding = 0.25;
-    const count = typeof labels === "number" ? labels : labels.length;
-    let width = (totalWidth * (1 - padding)) / Math.max(1, count);
-    if (Array.isArray(labels) && labels.length > 1) {
-        const xs = labels
-            .map(l => scale(new Date(l)))
-            .filter(Number.isFinite)
-            .sort((a, b) => a - b);
-        let gap = Infinity;
-        for (let i = 1; i < xs.length; i++) gap = Math.min(gap, xs[i] - xs[i - 1]);
-        if (Number.isFinite(gap) && gap > 0) width = Math.min(width, gap * (1 - padding));
-    }
-    return Math.max(1, width);
-}
 
-/** Left x of a bar. */
-export function getBarPosition(scale: XScale, label: string, barWidth: number): number {
-    if (isBandScale(scale)) {
-        return scale(label) ?? 0;
-    }
-    return scale(new Date(label)) - barWidth / 2;
+    // Keep the total outside the date domain and leave room for both edge bars.
+    const step = (range[1] - range[0]) / data.length;
+    const dates = data.filter(d => !d.isTotal).map(d => parsePeriodDate(d.label));
+    if (new Set(dates.map(Number)).size !== dates.length) throw new Error("Time scale labels must represent distinct dates.");
+    const timeTotalX = config.showTotal ? range[1] - step / 2 : undefined;
+    const xScale = d3
+        .scaleTime()
+        .domain(d3.extent(dates) as [Date, Date])
+        .range([range[0] + step / 2, range[1] - step * (config.showTotal ? 1.5 : 0.5)]);
+    const centers = new Map(dates.map((date, i) => [data[i].label, xScale(date)]));
+    if (timeTotalX !== undefined) centers.set(config.totalLabel, timeTotalX);
+    const xs = Array.from(centers.values()).sort((a, b) => a - b);
+    let gap = step;
+    for (let i = 1; i < xs.length; i++) gap = Math.min(gap, xs[i] - xs[i - 1]);
+    return { xScale, barWidth: Math.max(1, gap * 0.75), center: label => centers.get(label) ?? 0, timeTotalX };
 }
 
 /** True for bars that are drawn from zero (opening balance, subtotals, grand total). */
