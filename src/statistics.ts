@@ -3,6 +3,7 @@
 
 import * as d3 from "d3";
 import { median, variance, deviation, quantile, bisector, ascending } from "d3";
+import { fSurvival, tCritical95 } from "./inference.js";
 
 // ============================================================================
 // TYPE DEFINITIONS
@@ -61,11 +62,11 @@ export interface OutlierAnalysis {
 }
 
 export interface DataQualityAssessment {
-    completeness: number; // percentage of non-null values
-    consistency: number; // coefficient of variation
-    accuracy: number; // percentage within expected range
-    validity: number; // percentage of valid data types
-    duplicates: number; // count of duplicate values
+    completeness: number; // fraction of non-null values
+    consistency: number; // score from 0 to 100 based on relative standard deviation
+    accuracy: number; // fraction of valid observations within the expected range
+    validity: number; // fraction of observations with a valid data type
+    duplicates: number; // repeated observations after their first occurrence
     issues: string[];
     anomalies: OutlierAnalysis;
     recommendations: string[];
@@ -78,6 +79,8 @@ export interface VarianceAnalysis {
     withinGroupVariance: number;
     betweenGroupVariance: number;
     fStatistic: number;
+    /** One-way ANOVA upper-tail probability, or null when the test is undefined. */
+    pValue: number | null;
     significance: string;
     varianceContributions: Array<{
         label: string;
@@ -99,6 +102,7 @@ export interface TrendAnalysis {
     rSquared: number;
     direction: "increasing" | "decreasing" | "stable";
     strength: "strong" | "moderate" | "weak" | "none";
+    /** Nominal prediction interval level in percent, or 0 when no interval is estimable. */
     confidence: number;
     trend: "increasing" | "decreasing" | "stable";
     projectedValues: Array<{
@@ -158,8 +162,7 @@ export function createStatisticalSystem(): StatisticalSystem {
      * Enhanced with D3.js statistical functions
      */
     function calculateSummary(data: number[]): StatisticalSummary {
-        // Filter out null/undefined values
-        const cleanData = data.filter(d => d != null && !isNaN(d)).sort(d3.ascending);
+        const cleanData = data.filter(Number.isFinite).sort(d3.ascending);
 
         if (cleanData.length === 0) {
             // Return empty statistical summary instead of throwing
@@ -257,7 +260,7 @@ export function createStatisticalSystem(): StatisticalSystem {
         const cleanData: OutlierAnalysis["cleanData"] = [];
 
         data.forEach((value, index) => {
-            if (value == null || isNaN(value)) return;
+            if (!Number.isFinite(value)) return;
 
             const isOutlier = value < lowerBound || value > upperBound;
             const isExtreme = value < extremeLowerBound || value > extremeUpperBound;
@@ -298,7 +301,7 @@ export function createStatisticalSystem(): StatisticalSystem {
                 totalOutliers: outliers.length,
                 mildOutliers,
                 extremeOutliers,
-                outlierPercentage: data.length > 0 ? (outliers.length / data.length) * 100 : 0,
+                outlierPercentage: summary.count > 0 ? (outliers.length / summary.count) * 100 : 0,
             },
         };
     }
@@ -315,60 +318,42 @@ export function createStatisticalSystem(): StatisticalSystem {
             duplicateTolerance = 0.1, // 10% duplicate tolerance
         } = options;
 
-        const totalCount = data.length;
+        const values = data.map(item => (item !== null && typeof item === "object" ? item.value : item));
+        const totalCount = values.length;
         let nullCount = 0;
         let typeValidCount = 0;
         let rangeValidCount = 0;
-        const duplicates = new Set();
-        const seen = new Set();
-
-        // Analyze each data point
-        data.forEach(item => {
-            // Check for null/undefined
-            if (item == null || (item && item.value == null)) {
+        let duplicates = 0;
+        const seen = new Set<unknown>();
+        for (const value of values) {
+            if (value == null) {
                 nullCount++;
-                return;
+                continue;
             }
-
-            // Check data type (check the value property if it exists, otherwise the item itself)
-            const valueToCheck = item && typeof item === "object" && "value" in item ? item.value : item;
-            const itemType = typeof valueToCheck;
-            if (allowedTypes.includes(itemType)) {
+            if (allowedTypes.includes(typeof value) && (typeof value !== "number" || Number.isFinite(value))) {
                 typeValidCount++;
-            }
-
-            // Check range (for numbers)
-            if (itemType === "number" && expectedRange) {
-                if (valueToCheck >= expectedRange[0] && valueToCheck <= expectedRange[1]) {
+                if (!expectedRange || (typeof value === "number" && value >= expectedRange[0] && value <= expectedRange[1])) {
                     rangeValidCount++;
                 }
-            } else if (!expectedRange) {
-                rangeValidCount++; // No range constraint
             }
+            if (seen.has(value)) duplicates++;
+            else seen.add(value);
+        }
 
-            // Check duplicates
-            const itemStr = JSON.stringify(valueToCheck);
-            if (seen.has(itemStr)) {
-                duplicates.add(itemStr);
-            } else {
-                seen.add(itemStr);
-            }
-        });
+        const completeness = totalCount ? (totalCount - nullCount) / totalCount : 0;
+        const validity = totalCount ? typeValidCount / totalCount : 0;
+        const accuracy = totalCount ? rangeValidCount / totalCount : 0;
+        const numericData = values.filter(Number.isFinite);
+        const meanMagnitude = Math.abs(d3.mean(numericData) ?? 0);
+        const spread = deviation(numericData) ?? 0;
+        let consistency = 0;
+        if (numericData.length && spread === 0) consistency = 100;
+        else if (meanMagnitude > 0) consistency = Math.max(0, 100 * (1 - spread / meanMagnitude));
 
-        // Calculate quality metrics
-        const completeness = (totalCount - nullCount) / totalCount;
-        const validity = typeValidCount / totalCount;
-        const accuracy = rangeValidCount / totalCount;
-
-        // Consistency (coefficient of variation for numeric data)
-        const numericData = data.filter(d => typeof d === "number" && !isNaN(d));
-        const cv = numericData.length > 0 ? (deviation(numericData) || 0) / (d3.mean(numericData) || 1) : 0;
-        const consistency = Math.max(0, 100 - cv * 100); // Invert CV for consistency score
-
-        // Outlier analysis for numeric data
+        // Pass the unfiltered array so indices still identify the original observations.
         const anomalies =
             numericData.length > 0
-                ? detectOutliers(numericData)
+                ? detectOutliers(values)
                 : {
                       outliers: [],
                       cleanData: [],
@@ -380,18 +365,18 @@ export function createStatisticalSystem(): StatisticalSystem {
 
         // Generate recommendations
         const recommendations: string[] = [];
-        if (completeness < 1 - nullTolerance) {
+        if (totalCount && completeness < 1 - nullTolerance) {
             recommendations.push(`Improve data completeness: ${nullCount} missing values detected`);
             recommendations.push("Remove or impute missing values");
         }
-        if (validity < 0.95) {
+        if (totalCount && validity < 0.95) {
             recommendations.push(`Validate data types: ${totalCount - typeValidCount} invalid types found`);
         }
-        if (accuracy < 0.9 && expectedRange) {
+        if (totalCount && accuracy < 0.9 && expectedRange) {
             recommendations.push(`Check data accuracy: ${totalCount - rangeValidCount} values outside expected range`);
         }
-        if (duplicates.size > duplicateTolerance * totalCount) {
-            recommendations.push(`Remove duplicates: ${duplicates.size} duplicate values detected`);
+        if (duplicates > duplicateTolerance * totalCount) {
+            recommendations.push(`Remove duplicates: ${duplicates} duplicate values detected`);
         }
         if (anomalies.summary.outlierPercentage > 5) {
             recommendations.push(
@@ -410,8 +395,8 @@ export function createStatisticalSystem(): StatisticalSystem {
         if (expectedRange && totalCount - rangeValidCount > 0) {
             issues.push(`${totalCount - rangeValidCount} values outside expected range`);
         }
-        if (duplicates.size > 0) {
-            issues.push(`${duplicates.size} duplicate values found`);
+        if (duplicates > 0) {
+            issues.push(`${duplicates} duplicate values found`);
         }
         if (anomalies.summary.totalOutliers > 0) {
             issues.push(`${anomalies.summary.totalOutliers} outliers detected`);
@@ -422,7 +407,7 @@ export function createStatisticalSystem(): StatisticalSystem {
             consistency,
             accuracy,
             validity,
-            duplicates: duplicates.size,
+            duplicates,
             issues,
             anomalies,
             recommendations,
@@ -434,10 +419,11 @@ export function createStatisticalSystem(): StatisticalSystem {
     // ========================================================================
 
     /**
-     * Analyze variance contributions in waterfall data
-     * Identifies key drivers of variability
+     * Compute shares of the total squared deviation and a one-way ANOVA.
+     * Groups use the initial ASCII letters of each label, or the whole label if there are none.
      */
     function analyzeVariance(data: Array<{ label: string; value: number }>): VarianceAnalysis {
+        data = data.filter(item => Number.isFinite(item.value));
         const values = data.map(d => d.value);
         const totalVariance = variance(values) || 0;
 
@@ -448,11 +434,13 @@ export function createStatisticalSystem(): StatisticalSystem {
         const positiveVariance = positiveValues.length > 0 ? variance(positiveValues) || 0 : 0;
         const negativeVariance = negativeValues.length > 0 ? variance(negativeValues) || 0 : 0;
 
-        // Calculate individual contributions
+        // Shares use the full sum of squares. Preserve zero shares for constant data
+        // even if rounding the mean leaves a tiny residual.
         const mean = d3.mean(values) || 0;
+        const sumOfSquares = totalVariance > 0 ? d3.sum(values, value => (value - mean) ** 2) : 0;
         const varianceContributions = data.map(item => {
             const variance = Math.pow(item.value - mean, 2);
-            const contribution = totalVariance > 0 ? (variance / totalVariance) * 100 : 0;
+            const contribution = sumOfSquares > 0 ? (variance / sumOfSquares) * 100 : 0;
             return {
                 label: item.label,
                 value: item.value,
@@ -469,56 +457,25 @@ export function createStatisticalSystem(): StatisticalSystem {
             variance: item.variance,
         }));
 
-        // Calculate additional statistical measures for ANOVA-style analysis
-        const groupMean = d3.mean(values) || 0;
-
-        // Group data by categories (try to extract category from label, fallback to positive/negative)
-        const categoryGroups = new Map();
-        data.forEach(item => {
-            // Try to extract category from label (e.g., "A1" -> "A", "Category1" -> "Category")
-            const category = item.label.match(/^([A-Za-z]+)/)?.[1] || (item.value > 0 ? "positive" : "negative");
-
-            if (!categoryGroups.has(category)) {
-                categoryGroups.set(category, []);
-            }
-            categoryGroups.get(category).push(item.value);
-        });
-
-        const groups = Array.from(categoryGroups.entries())
-            .map(([name, values]) => ({
-                name,
-                values,
-            }))
-            .filter(g => g.values.length > 0);
-
-        // Calculate between-group variance
-        let betweenGroupVariance = 0;
-        if (groups.length > 1) {
-            const groupMeans = groups.map(g => d3.mean(g.values) || 0);
-            const groupSizes = groups.map(g => g.values.length);
-            betweenGroupVariance =
-                groups.reduce((sum, group, i) => {
-                    const groupMeanValue = groupMeans[i];
-                    const groupSize = groupSizes[i];
-                    return sum + groupSize * Math.pow(groupMeanValue - groupMean, 2);
-                }, 0) /
-                (groups.length - 1);
+        // Group A1, A2, ... by their label prefix. Never use the outcome itself to define a group.
+        const categories = new Map<string, number[]>();
+        for (const { label, value } of data) {
+            const key = label.match(/^[A-Za-z]+/)?.[0] ?? label;
+            const group = categories.get(key);
+            if (group) group.push(value);
+            else categories.set(key, [value]);
         }
 
-        // Within-group variance
-        const withinGroupVariance =
-            groups.length > 0
-                ? groups.reduce((sum, group) => {
-                      const groupVar = variance(group.values) || 0;
-                      return sum + groupVar * (group.values.length - 1);
-                  }, 0) / Math.max(1, values.length - groups.length)
-                : totalVariance;
-
-        // F-statistic for variance analysis
-        const fStatistic = betweenGroupVariance > 0 && withinGroupVariance > 0 ? betweenGroupVariance / withinGroupVariance : 0;
-
-        // Significance level (simplified p-value approximation)
-        const significance = fStatistic > 4 ? "significant" : fStatistic > 2 ? "moderate" : "not significant";
+        const groups = Array.from(categories.values());
+        const betweenDF = groups.length - 1;
+        const withinDF = values.length - groups.length;
+        const betweenGroupVariance =
+            betweenDF > 0 ? d3.sum(groups, group => group.length * ((d3.mean(group) ?? 0) - mean) ** 2) / betweenDF : 0;
+        const withinGroupVariance = withinDF > 0 ? d3.sum(groups, group => (variance(group) ?? 0) * (group.length - 1)) / withinDF : 0;
+        const fStatistic = withinGroupVariance > 0 ? betweenGroupVariance / withinGroupVariance : 0;
+        const pValue = betweenDF > 0 && withinGroupVariance > 0 ? fSurvival(fStatistic, betweenDF, withinDF) : null;
+        const significance =
+            pValue === null ? "insufficient data" : pValue < 0.05 ? "significant" : pValue < 0.1 ? "moderate" : "not significant";
 
         return {
             totalVariance,
@@ -527,6 +484,7 @@ export function createStatisticalSystem(): StatisticalSystem {
             withinGroupVariance,
             betweenGroupVariance,
             fStatistic,
+            pValue,
             significance,
             varianceContributions,
             significantFactors,
@@ -535,9 +493,10 @@ export function createStatisticalSystem(): StatisticalSystem {
 
     /**
      * Analyze trend patterns in time series data
-     * Provides statistical trend analysis with confidence intervals
+     * Fits a line and projects three periods with 95% prediction intervals.
      */
     function analyzeTrend(data: Array<{ x: number; y: number }>): TrendAnalysis {
+        data = data.filter(item => Number.isFinite(item.x) && Number.isFinite(item.y));
         if (data.length < 2) {
             // Return empty trend analysis instead of throwing
             return {
@@ -558,7 +517,8 @@ export function createStatisticalSystem(): StatisticalSystem {
         const yValues = data.map(d => d.y);
 
         // Calculate linear regression
-        const xMean = d3.mean(xValues) || 0;
+        const [firstX, lastX] = d3.extent(xValues) as [number, number];
+        const xMean = firstX === lastX ? firstX : d3.mean(xValues) || 0;
         const yMean = d3.mean(yValues) || 0;
 
         let numerator = 0;
@@ -573,34 +533,34 @@ export function createStatisticalSystem(): StatisticalSystem {
 
         const slope = denominator !== 0 ? numerator / denominator : 0;
 
-        // Calculate correlation coefficient
-        const xStd = deviation(xValues) || 0;
-        const yStd = deviation(yValues) || 0;
-        const correlation = xStd * yStd !== 0 ? numerator / (Math.sqrt(denominator) * yStd * Math.sqrt(data.length - 1)) : 0;
+        const ySquares = d3.sum(yValues, y => (y - yMean) ** 2);
+        const scale = Math.sqrt(denominator) * Math.sqrt(ySquares);
+        const correlation = scale > 0 ? Math.max(-1, Math.min(1, numerator / scale)) : 0;
 
-        // Determine trend characteristics
-        const direction = slope > 0.01 ? "increasing" : slope < -0.01 ? "decreasing" : "stable";
+        // Measure change over the average observed step, independent of the x units.
+        const step = (lastX - firstX) / (data.length - 1);
+        const change = slope * step;
+        const direction = change > 0.01 ? "increasing" : change < -0.01 ? "decreasing" : "stable";
         const strength = Math.abs(correlation) > 0.7 ? "strong" : Math.abs(correlation) > 0.3 ? "moderate" : "weak";
-        const confidence = Math.abs(correlation) * 100;
 
-        // Generate projections (simple linear extrapolation)
-        const lastX = Math.max(...xValues);
-        const projectedValues = Array.from({ length: 3 }, (_, i) => {
-            const period = lastX + (i + 1);
-            const value = yMean + slope * (period - xMean);
-            const standardError = Math.sqrt(variance(yValues) || 0) / Math.sqrt(data.length);
-
-            return {
-                period,
-                value,
-                x: period, // alias for backward compatibility
-                y: value, // alias for backward compatibility
-                confidence: {
-                    lower: value - 1.96 * standardError,
-                    upper: value + 1.96 * standardError,
-                },
-            };
-        });
+        const df = data.length - 2;
+        const projectedValues: TrendAnalysis["projectedValues"] = [];
+        if (df > 0 && denominator > 0) {
+            const residuals = d3.sum(data, d => (d.y - yMean - slope * (d.x - xMean)) ** 2);
+            const multiplier = tCritical95(df) * Math.sqrt(residuals / df);
+            for (let i = 1; i <= 3; i++) {
+                const period = lastX + i * step;
+                const value = yMean + slope * (period - xMean);
+                const margin = multiplier * Math.sqrt(1 + 1 / data.length + (period - xMean) ** 2 / denominator);
+                projectedValues.push({
+                    period,
+                    value,
+                    x: period,
+                    y: value,
+                    confidence: { lower: value - margin, upper: value + margin },
+                });
+            }
+        }
 
         // Calculate intercept and R-squared
         const intercept = yMean - slope * xMean;
@@ -613,7 +573,7 @@ export function createStatisticalSystem(): StatisticalSystem {
             rSquared,
             direction,
             strength,
-            confidence,
+            confidence: projectedValues.length ? 95 : 0,
             trend: direction, // alias for backward compatibility
             projectedValues,
             forecast: projectedValues, // alias for backward compatibility
@@ -780,7 +740,7 @@ export function analyzeWaterfallStatistics(
     // Generate business insights
     const insights: string[] = [];
 
-    if (variance.significantFactors.length > 0) {
+    if (variance.totalVariance > 0 && variance.significantFactors.length > 0) {
         const topFactor = variance.significantFactors[0];
         insights.push(`${topFactor.label} is the primary driver of variance (${topFactor.impact} impact)`);
     }
@@ -789,8 +749,8 @@ export function analyzeWaterfallStatistics(
         insights.push("High volatility detected - consider risk management strategies");
     }
 
-    const positiveCount = values.filter(v => v > 0).length;
-    const negativeCount = values.filter(v => v < 0).length;
+    const positiveCount = values.filter(v => Number.isFinite(v) && v > 0).length;
+    const negativeCount = values.filter(v => Number.isFinite(v) && v < 0).length;
     const ratio = positiveCount / negativeCount;
 
     if (ratio > 2) {
