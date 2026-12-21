@@ -1,6 +1,6 @@
 {
   "name": "mintwaterfall",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Accessible, themeable waterfall charts for D3.js v7 — subtotals, stacked segments, tooltips, keyboard navigation, brush/zoom and SVG/PNG/CSV export. Written in TypeScript.",
   "main": "dist/mintwaterfall.cjs",
   "module": "dist/mintwaterfall.esm.js",
@@ -54,7 +54,7 @@
     "version": "node scripts/sync-version.mjs && git add src/version.ts",
     "check:size": "node scripts/check-size.mjs",
     "check:package": "node scripts/check-package.mjs",
-    "docs:api": "typedoc",
+    "docs:api": "node --experimental-import-meta-resolve --import ./scripts/typedoc-compat.mjs ./node_modules/typedoc/bin/typedoc",
     "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.{js,ts}\" \"e2e/**/*.ts\" \"scripts/**/*.mjs\" \"*.{js,json,md}\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.{js,ts}\" \"e2e/**/*.ts\" \"scripts/**/*.mjs\" \"*.{js,json,md}\""
   },
