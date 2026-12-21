@@ -35,6 +35,7 @@ jobs:
           cp mintwaterfall-example.html _site/index.html
           cp mintwaterfall-example.html _site/mintwaterfall-example.html
           cp dist/mintwaterfall.min.js dist/mintwaterfall.umd.js dist/mintwaterfall.esm.js _site/dist/
+          cp dist/mintwaterfall-experimental.min.js _site/dist/
           cp -r api-docs _site/api
 
       - name: Deploy to gh-pages
