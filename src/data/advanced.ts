@@ -2,6 +2,7 @@
 import * as d3 from "d3";
 import { group, rollup, flatRollup, cross, index } from "d3";
 import { DataItem, StackItem, AggregationType, validateData } from "./validation.js";
+import { parsePeriodDate } from "./dates.js";
 
 export { DataItem, StackItem, AggregationType };
 
@@ -29,7 +30,7 @@ export type NestedIndexMap<T> = Map<any, Map<any, T>>;
 
 // Temporal aggregation types
 export interface TemporalOptions {
-    timeAccessor: (d: any) => Date;
+    timeAccessor: (d: any) => Date | string | number;
     valueAccessor: (d: any) => number;
     interval: d3.TimeInterval;
     aggregation?: AggregationType;
@@ -211,11 +212,12 @@ export function aggregateByTime(data: any[], options: TemporalOptions): DataItem
                     return d3.sum(values, valueAccessor);
             }
         },
-        d => interval(timeAccessor(d))
+        d => interval(parsePeriodDate(timeAccessor(d)))
     );
 
     // Convert to waterfall format
-    return Array.from(grouped.entries()).map(([date, value]) => ({
+    const periods = Array.from(grouped.entries()).sort(([a], [b]) => a.getTime() - b.getTime());
+    return periods.map(([date, value]) => ({
         label: d3.timeFormat("%Y-%m-%d")(date),
         stacks: [
             {
@@ -301,16 +303,12 @@ export function aggregateWaterfallByPeriod(data: DataItem[], timeKey: string, in
 
             return Array.from(stacksByColor.values());
         },
-        item => {
-            // Try to parse time from the item (assuming it's in the label or a property)
-            const timeStr = (item as any)[timeKey] || item.label;
-            const date = new Date(timeStr);
-            return isNaN(date.getTime()) ? new Date() : interval(date);
-        }
+        item => interval(parsePeriodDate((item as any)[timeKey] ?? item.label))
     );
 
     // Convert to waterfall format
-    return Array.from(timeGrouped.entries()).map(([date, stacks]) => ({
+    const periods = Array.from(timeGrouped.entries()).sort(([a], [b]) => a.getTime() - b.getTime());
+    return periods.map(([date, stacks]) => ({
         label: d3.timeFormat("%Y-%m-%d")(date),
         stacks: stacks,
     }));
@@ -478,7 +476,7 @@ export function createAdvancedDataProcessor() {
     // Aggregate data by time periods
     function aggregateByTime<T>(
         data: T[],
-        timeAccessor: (d: T) => Date,
+        timeAccessor: (d: T) => Date | string | number,
         granularity: "day" | "week" | "month" | "year",
         reducer: (values: T[]) => any
     ): any[] {
@@ -486,28 +484,17 @@ export function createAdvancedDataProcessor() {
             return [];
         }
 
+        const format = d3.timeFormat(granularity === "year" ? "%Y" : granularity === "month" ? "%Y-%m" : "%Y-%m-%d");
         const timeGroups = group(data, (d: T) => {
-            const date = timeAccessor(d);
-            if (!date || !(date instanceof Date)) return "invalid";
-
-            switch (granularity) {
-                case "day":
-                    return date.toISOString().split("T")[0];
-                case "week": {
-                    const week = new Date(date);
-                    week.setDate(date.getDate() - date.getDay());
-                    return week.toISOString().split("T")[0];
-                }
-                case "month":
-                    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-                case "year":
-                    return String(date.getFullYear());
-                default:
-                    return date.toISOString().split("T")[0];
-            }
+            const date = parsePeriodDate(timeAccessor(d));
+            if (granularity !== "week") return format(date);
+            const sunday = new Date(date);
+            sunday.setDate(date.getDate() - date.getDay());
+            return format(sunday);
         });
 
-        return Array.from(timeGroups.entries()).map(([period, values]) => ({
+        const periods = Array.from(timeGroups.entries()).sort(([a], [b]) => a.localeCompare(b));
+        return periods.map(([period, values]) => ({
             period,
             data: reducer(values),
             count: values.length,

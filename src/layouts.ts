@@ -144,6 +144,14 @@ export interface HierarchyLayouts {
     pack(data: HierarchicalData | any[], options?: LayoutOptions & HierarchyOptions): LayoutNode;
 }
 
+function packHierarchy<T>(root: d3.HierarchyNode<T>, size: [number, number], padding: number) {
+    const pack = d3.pack<T>().size(size);
+    // D3's default radius calculation divides by the root radius when fitting the pack.
+    if (root.value === 0) pack.radius(() => 0);
+    else pack.padding(padding);
+    return pack(root);
+}
+
 /**
  * Creates a hierarchical layout system for advanced data visualization
  * @returns {HierarchicalLayout} Layout system API
@@ -153,12 +161,12 @@ export function createHierarchicalLayout(): HierarchicalLayout {
     let padding = 0;
     let round = false;
     let layoutType: LayoutType = "treemap";
-    let paddingInner = 0;
-    let paddingOuter = 0;
-    let paddingTop = 0;
-    let paddingRight = 0;
-    let paddingBottom = 0;
-    let paddingLeft = 0;
+    let paddingInner: number | undefined;
+    let paddingOuter: number | undefined;
+    let paddingTop: number | undefined;
+    let paddingRight: number | undefined;
+    let paddingBottom: number | undefined;
+    let paddingLeft: number | undefined;
     let ratio = 1.618033988749895; // Golden ratio by default
 
     // Additional layout-specific options
@@ -209,7 +217,7 @@ export function createHierarchicalLayout(): HierarchicalLayout {
      * @returns {d3.HierarchyNode<any>} Processed layout data
      */
     function applyTreemapLayout(root: d3.HierarchyNode<any>): LayoutNode {
-        const treemap = d3.treemap().size(size).round(round).padding(padding);
+        const treemap = d3.treemap().size(size).round(round).padding(padding).tile(d3.treemapSquarify.ratio(ratio));
 
         // Apply additional padding options if they exist
         if (paddingInner !== undefined) treemap.paddingInner(paddingInner);
@@ -228,24 +236,22 @@ export function createHierarchicalLayout(): HierarchicalLayout {
      * @returns {LayoutNode} Processed layout data
      */
     function applyPartitionLayout(root: d3.HierarchyNode<any>): LayoutNode {
-        const partitionLayout = d3.partition().size(size).round(round).padding(padding);
+        const vertical = partitionOptions.orientation === "vertical";
+        const partitionLayout = d3
+            .partition()
+            .size(vertical ? [size[1], size[0]] : size)
+            .round(round)
+            .padding(padding);
 
         // Apply partition layout
         const result = partitionLayout(root) as LayoutNode;
 
         // Handle orientation for partition layout
-        if (partitionOptions.orientation === "vertical") {
+        if (vertical) {
             // Swap x/y coordinates and dimensions for vertical orientation
             result.each((node: LayoutNode) => {
-                if (node.x0 !== undefined && node.y0 !== undefined && node.x1 !== undefined && node.y1 !== undefined) {
-                    const temp = node.x0;
-                    node.x0 = node.y0;
-                    node.y0 = temp;
-
-                    const tempX1 = node.x1;
-                    node.x1 = node.y1;
-                    node.y1 = tempX1;
-                }
+                [node.x0, node.y0] = [node.y0, node.x0];
+                [node.x1, node.y1] = [node.y1, node.x1];
             });
         }
 
@@ -258,8 +264,7 @@ export function createHierarchicalLayout(): HierarchicalLayout {
      * @returns {LayoutNode} Processed layout data
      */
     function applyPackLayout(root: d3.HierarchyNode<any>): LayoutNode {
-        const packLayout = d3.pack().size(size).padding(padding);
-        return packLayout(root) as LayoutNode;
+        return packHierarchy(root, size, padding) as LayoutNode;
     }
 
     /**
@@ -313,27 +318,27 @@ export function createHierarchicalLayout(): HierarchicalLayout {
     };
 
     hierarchicalLayout.paddingInner = function (_?: number) {
-        return arguments.length ? ((paddingInner = _!), hierarchicalLayout) : paddingInner;
+        return arguments.length ? ((paddingInner = _!), hierarchicalLayout) : (paddingInner ?? padding);
     };
 
     hierarchicalLayout.paddingOuter = function (_?: number) {
-        return arguments.length ? ((paddingOuter = _!), hierarchicalLayout) : paddingOuter;
+        return arguments.length ? ((paddingOuter = _!), hierarchicalLayout) : (paddingOuter ?? padding);
     };
 
     hierarchicalLayout.paddingTop = function (_?: number) {
-        return arguments.length ? ((paddingTop = _!), hierarchicalLayout) : paddingTop;
+        return arguments.length ? ((paddingTop = _!), hierarchicalLayout) : (paddingTop ?? paddingOuter ?? padding);
     };
 
     hierarchicalLayout.paddingRight = function (_?: number) {
-        return arguments.length ? ((paddingRight = _!), hierarchicalLayout) : paddingRight;
+        return arguments.length ? ((paddingRight = _!), hierarchicalLayout) : (paddingRight ?? paddingOuter ?? padding);
     };
 
     hierarchicalLayout.paddingBottom = function (_?: number) {
-        return arguments.length ? ((paddingBottom = _!), hierarchicalLayout) : paddingBottom;
+        return arguments.length ? ((paddingBottom = _!), hierarchicalLayout) : (paddingBottom ?? paddingOuter ?? padding);
     };
 
     hierarchicalLayout.paddingLeft = function (_?: number) {
-        return arguments.length ? ((paddingLeft = _!), hierarchicalLayout) : paddingLeft;
+        return arguments.length ? ((paddingLeft = _!), hierarchicalLayout) : (paddingLeft ?? paddingOuter ?? padding);
     };
 
     hierarchicalLayout.round = function (_?: boolean) {
@@ -382,50 +387,34 @@ export function createHierarchyFromFlatData(
         return null;
     }
 
-    // Create map for fast lookup
-    const dataMap = new Map<string, HierarchicalData>();
-
-    // First pass: create nodes
-    const root: HierarchicalData = {
-        id: "root",
-        name: "Root",
-        children: [],
-    };
-    dataMap.set("root", root);
-
-    // Create nodes for each data item
-    data.forEach(item => {
+    const nodes = new Map<string, HierarchicalData>();
+    for (const item of data) {
         const id = idAccessor(item);
-        if (!id) {
-            console.warn("MintWaterfall: Item missing ID in createHierarchyFromFlatData");
-            return;
+        if (!id || nodes.has(id)) return null;
+        nodes.set(id, { id, name: id, data: item, value: valueAccessor ? valueAccessor(item) : item.value, children: [] });
+    }
+
+    // Keep the synthetic parent separate from user ids, including a literal "root".
+    let rootId = "root";
+    while (nodes.has(rootId)) rootId = "_" + rootId;
+    const root: HierarchicalData = { id: rootId, name: "Root", children: [] };
+    for (const node of nodes.values()) {
+        const parentId = parentAccessor(node.data);
+        const parent = parentId ? nodes.get(parentId) : root;
+        if (!parent) return null;
+        parent.children!.push(node);
+    }
+
+    // Every node has one parent. Any component unreachable from root contains a cycle.
+    const pending = [root];
+    let reached = 0;
+    while (pending.length) {
+        for (const child of pending.pop()!.children!) {
+            pending.push(child);
+            reached++;
         }
-
-        const node: HierarchicalData = {
-            id,
-            name: id,
-            data: item,
-            value: valueAccessor ? valueAccessor(item) : undefined,
-            children: [],
-        };
-        dataMap.set(id, node);
-    });
-
-    // Second pass: establish parent-child relationships
-    data.forEach(item => {
-        const id = idAccessor(item);
-        const parentId = parentAccessor(item) || "root";
-
-        const node = dataMap.get(id);
-        const parent = dataMap.get(parentId);
-
-        if (parent && node && parent.children) {
-            parent.children.push(node);
-        }
-    });
-
-    // Return the root node
-    return root;
+    }
+    return reached === nodes.size ? root : null;
 }
 
 /**
@@ -440,36 +429,21 @@ export function createHierarchy(data: HierarchicalData | any[], options: Hierarc
         return null;
     }
 
-    let hierarchyData: HierarchicalData | null;
-
-    // If data is flat array and we have accessor functions, convert to hierarchical
+    let root: HierarchicalData | null;
+    let leafValue = options.valueAccessor;
     if (Array.isArray(data) && options.idAccessor && options.parentAccessor) {
-        hierarchyData = createHierarchyFromFlatData(data, options.idAccessor, options.parentAccessor, options.valueAccessor);
+        root = createHierarchyFromFlatData(data, options.idAccessor, options.parentAccessor, leafValue);
+        // The accessor takes original records, so apply it only during conversion.
+        leafValue = undefined;
     } else {
-        // Assume data is already in hierarchical format
-        hierarchyData = data as HierarchicalData;
+        root = Array.isArray(data) ? { name: "Root", children: data } : data;
     }
+    if (!root) return null;
 
-    if (!hierarchyData) {
-        return null;
-    }
-
-    // Create d3.hierarchy object
-    const hierarchy = d3.hierarchy(hierarchyData);
-
-    // Apply value accessor if provided
-    if (options.valueAccessor) {
-        hierarchy.sum(d => {
-            // For leaf nodes, use the value accessor
-            if (!d.children || d.children.length === 0) {
-                return d.value !== undefined ? d.value : options.valueAccessor!(d) || 0;
-            }
-            // For parent nodes, return 0 (sum will be calculated from children)
-            return 0;
-        });
-    } else {
-        hierarchy.sum(d => d.value || 0);
-    }
+    const hierarchy = d3.hierarchy(root).sum(d => {
+        if (d.children?.length) return 0;
+        return leafValue ? leafValue(d) : (d.value ?? 0);
+    });
 
     // Apply sorting if provided
     if (options.sort) {
@@ -494,33 +468,33 @@ export function extractLayoutData(layoutData: LayoutNode, options: ExtractionOpt
     const result: ExtractedNode[] = [];
     const includeRoot = options.includeRoot || false;
     const includeInternal = options.includeInternal || false;
-    const maxDepth = options.maxDepth || Infinity;
+    const maxDepth = options.maxDepth ?? Infinity;
+    const ids = new Map<LayoutNode, string>();
+    const reserved = new Set(layoutData.descendants().map(node => node.data.id));
+    let nextId = 0;
 
     // Traverse the hierarchy
     layoutData.each((node: LayoutNode) => {
-        // Skip root if not included
-        if (!includeRoot && !node.parent) {
-            return;
+        // Assign ids before filtering so parents remain identifiable even when hidden.
+        let id = node.data.id;
+        if (!id) {
+            do {
+                id = `node-${nextId++}`;
+            } while (reserved.has(id));
         }
-
-        // Skip internal nodes if not included
-        if (!includeInternal && node.children && node.children.length > 0) {
-            return;
-        }
-
-        // Skip nodes beyond max depth
-        if (node.depth > maxDepth) {
-            return;
-        }
+        ids.set(node, id);
+        if (node.depth > maxDepth) return;
+        if (!node.parent && !includeRoot) return;
+        if (node.parent && !includeInternal && node.children?.length) return;
 
         // Extract node data with proper type casting
         result.push({
-            id: node.data.id || `node-${node.depth}-${node.height}`,
+            id,
             name: node.data.name || "",
-            value: node.value!,
+            value: node.value ?? 0,
             depth: node.depth,
             height: node.height,
-            parent: node.parent ? node.parent.data.id || `node-${node.parent.depth}-${node.parent.height}` : null,
+            parent: node.parent ? ids.get(node.parent)! : null,
             x0: node.x0 || 0,
             y0: node.y0 || 0,
             x1: node.x1 || 0,
@@ -547,8 +521,8 @@ export function convertToWaterfallFormat(layoutData: LayoutNode, options: Conver
 
     const extractedData = extractLayoutData(layoutData, {
         includeRoot: options.includeRoot || false,
-        includeInternal: options.includeInternal || true,
-        maxDepth: options.maxDepth || 2,
+        includeInternal: options.includeInternal ?? true,
+        maxDepth: options.maxDepth ?? 2,
     });
 
     // Generate color scale if not provided
@@ -580,47 +554,26 @@ export function convertToWaterfallFormat(layoutData: LayoutNode, options: Conver
     });
 }
 
-// Export layout helpers for direct use
+function runLayout(type: "treemap" | "partition" | "pack", data: HierarchicalData | any[], options: LayoutOptions & HierarchyOptions = {}) {
+    const hierarchy = createHierarchy(data, options);
+    if (!hierarchy) throw new Error("Failed to create hierarchy");
+    const layout = createHierarchicalLayout()
+        .type(type)
+        .size(options.size ?? [800, 400])
+        .padding(options.padding ?? 1)
+        .round(options.round ?? false)
+        .partitionOrientation(options.orientation ?? "horizontal");
+    for (const key of ["paddingInner", "paddingOuter", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "ratio"] as const) {
+        const value = options[key];
+        if (value !== undefined) layout[key](value);
+    }
+    return layout(hierarchy);
+}
+
 export const hierarchyLayouts: HierarchyLayouts = {
-    treemap: function (data: HierarchicalData | any[], options: LayoutOptions & HierarchyOptions = {}) {
-        const layout = createHierarchicalLayout()
-            .type("treemap")
-            .size(options.size || [800, 400])
-            .padding(options.padding || 1);
-
-        const hierarchy = createHierarchy(data, options);
-        if (!hierarchy) {
-            throw new Error("Failed to create hierarchy");
-        }
-        return layout(hierarchy);
-    },
-
-    partition: function (data: HierarchicalData | any[], options: LayoutOptions & HierarchyOptions = {}) {
-        const layout = createHierarchicalLayout()
-            .type("partition")
-            .size(options.size || [800, 400])
-            .padding(options.padding || 1)
-            .partitionOrientation(options.orientation || "horizontal");
-
-        const hierarchy = createHierarchy(data, options);
-        if (!hierarchy) {
-            throw new Error("Failed to create hierarchy");
-        }
-        return layout(hierarchy);
-    },
-
-    pack: function (data: HierarchicalData | any[], options: LayoutOptions & HierarchyOptions = {}) {
-        const layout = createHierarchicalLayout()
-            .type("pack")
-            .size(options.size || [800, 400])
-            .padding(options.padding || 1);
-
-        const hierarchy = createHierarchy(data, options);
-        if (!hierarchy) {
-            throw new Error("Failed to create hierarchy");
-        }
-        return layout(hierarchy);
-    },
+    treemap: (data, options) => runLayout("treemap", data, options),
+    partition: (data, options) => runLayout("partition", data, options),
+    pack: (data, options) => runLayout("pack", data, options),
 };
 
 // ============================================================================
@@ -720,6 +673,48 @@ export interface HierarchicalLayoutSystem {
 // ============================================================================
 
 export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
+    // A label can occur in several branches, or more than once under one parent.
+    // Number equal siblings once per parent so wide trees need only a single scan.
+    type Node = d3.HierarchyNode<AdvancedHierarchicalData>;
+    const occurrences = new WeakMap<Node, number>();
+    function nodeKey(node: Node): string {
+        const path = node.ancestors().map(part => {
+            if (part.parent && !occurrences.has(part)) {
+                const counts = new Map<string, number>();
+                for (const sibling of part.parent.children ?? []) {
+                    const name = sibling.data.name;
+                    const index = counts.get(name) ?? 0;
+                    occurrences.set(sibling, index);
+                    counts.set(name, index + 1);
+                }
+            }
+            return [part.data.name, occurrences.get(part) ?? 0];
+        });
+        return JSON.stringify(path);
+    }
+
+    function joinNodes<N extends Node>(
+        container: d3.Selection<any, any, any, any>,
+        tag: "g" | "path" | "rect",
+        className: string,
+        nodes: N[]
+    ) {
+        const update = container.selectAll<SVGElement, N>("." + className).data(nodes, nodeKey);
+        update.exit().transition().duration(300).attr("opacity", 0).remove();
+        const enter = update.enter().append<SVGElement>(tag).attr("class", className);
+        // A node can return while its previous exit is still running.
+        const merged = enter.merge(update.interrupt().attr("opacity", null)).order();
+        return { enter, merged };
+    }
+
+    // Parent values already summarize the descendants. Only leaves contribute new weight.
+    function weightedHierarchy(data: AdvancedHierarchicalData, weight = (d: AdvancedHierarchicalData) => d.value ?? 0) {
+        return d3
+            .hierarchy(data)
+            .sum(d => (d.children?.length ? 0 : weight(d)))
+            .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
+    }
+
     // ========================================================================
     // TREEMAP LAYOUT (d3.treemap)
     // ========================================================================
@@ -728,11 +723,7 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
         data: AdvancedHierarchicalData,
         config: TreemapConfig
     ): d3.HierarchyRectangularNode<AdvancedHierarchicalData> {
-        // Create hierarchy
-        const root = d3
-            .hierarchy(data)
-            .sum(d => d.value || 0)
-            .sort((a, b) => (b.value || 0) - (a.value || 0));
+        const root = weightedHierarchy(data);
 
         // Create treemap layout
         const treemap = d3
@@ -752,20 +743,8 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
     ): void {
         const colorScale = config.colorScale || d3.scaleOrdinal(d3.schemeCategory10);
 
-        // Create treemap group
-        const treemapGroup = container.selectAll(".treemap-group").data([0]);
-
-        const treemapGroupEnter = treemapGroup.enter().append("g").attr("class", "treemap-group");
-
-        const treemapGroupMerged = treemapGroupEnter.merge(treemapGroup as any);
-
-        // Get leaf nodes for rendering
-        const leaves = layout.leaves();
-
-        // Create rectangles for leaf nodes
-        const cells = treemapGroupMerged.selectAll(".treemap-cell").data(leaves, (d: any) => d.data.name);
-
-        const cellsEnter = cells.enter().append("g").attr("class", "treemap-cell");
+        const group = container.selectAll(".treemap-group").data([0]).join("g").attr("class", "treemap-group");
+        const { enter: cellsEnter, merged: cellsMerged } = joinNodes(group, "g", "treemap-cell", layout.leaves());
 
         // Add rectangles
         cellsEnter.append("rect").attr("class", "treemap-rect");
@@ -775,8 +754,6 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
 
         // Add value labels
         cellsEnter.append("text").attr("class", "treemap-value");
-
-        const cellsMerged = cellsEnter.merge(cells as any);
 
         // Update rectangles
         cellsMerged
@@ -836,8 +813,6 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
                     .attr("opacity", 0.8)
                     .attr("stroke-width", 1);
             });
-
-        cells.exit().transition().duration(300).attr("opacity", 0).remove();
     }
 
     // ========================================================================
@@ -848,14 +823,11 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
         data: AdvancedHierarchicalData,
         config: PartitionConfig
     ): d3.HierarchyRectangularNode<AdvancedHierarchicalData> {
-        // Create hierarchy
-        const root = d3
-            .hierarchy(data)
-            .sum(d => d.value || 0)
-            .sort((a, b) => (b.value || 0) - (a.value || 0));
-
-        // Create partition layout
-        const partition = d3.partition<AdvancedHierarchicalData>().size([2 * Math.PI, Math.min(config.width, config.height) / 2]);
+        const root = weightedHierarchy(data);
+        // Icicles render depth horizontally. Sunbursts use an angle and a radial coordinate.
+        const partition = d3
+            .partition<AdvancedHierarchicalData>()
+            .size(config.type === "icicle" ? [config.height, config.width] : [2 * Math.PI, Math.min(config.width, config.height) / 2]);
 
         return partition(root);
     }
@@ -866,23 +838,18 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
         config: PartitionConfig
     ): void {
         const colorScale = config.colorScale || d3.scaleOrdinal(d3.schemeCategory10);
-        const radius = Math.min(config.width, config.height) / 2;
-        const innerRadius = config.innerRadius || 0;
-
-        // Create partition group
-        const partitionGroup = container.selectAll(".partition-group").data([0]);
-
-        const partitionGroupEnter = partitionGroup
-            .enter()
-            .append("g")
-            .attr("class", "partition-group")
-            .attr("transform", `translate(${config.width / 2}, ${config.height / 2})`);
-
-        const partitionGroupMerged = partitionGroupEnter.merge(partitionGroup as any);
+        const partitionGroupMerged = container.selectAll(".partition-group").data([0]).join("g").attr("class", "partition-group");
 
         if (config.type === "sunburst") {
+            partitionGroupMerged.selectAll(".partition-rect").remove();
+            partitionGroupMerged.attr("transform", `translate(${config.width / 2}, ${config.height / 2})`);
+            const maxRadius = Math.min(config.width, config.height) / 2;
+            const radius = Math.max(0, Math.min(maxRadius, config.outerRadius ?? maxRadius));
+            const innerRadius = Math.max(0, Math.min(radius, config.innerRadius ?? 0));
             renderSunburst(partitionGroupMerged, layout, colorScale, radius, innerRadius, config);
         } else {
+            partitionGroupMerged.selectAll(".partition-arc").remove();
+            partitionGroupMerged.attr("transform", null);
             renderIcicle(partitionGroupMerged, layout, colorScale, config);
         }
     }
@@ -895,40 +862,33 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
         innerRadius: number,
         config: PartitionConfig
     ): void {
+        const radial = d3
+            .scaleSqrt()
+            .domain([layout.y1, layout.y1 * (layout.height + 1)])
+            .range([innerRadius, radius]);
         const arc = d3
             .arc<d3.HierarchyRectangularNode<AdvancedHierarchicalData>>()
             .startAngle(d => d.x0)
             .endAngle(d => d.x1)
-            .innerRadius(d => (Math.sqrt(d.y0) * radius) / Math.sqrt(layout.y1))
-            .outerRadius(d => (Math.sqrt(d.y1) * radius) / Math.sqrt(layout.y1));
+            .innerRadius(d => radial(d.y0))
+            .outerRadius(d => radial(d.y1));
 
         const descendants = layout.descendants().filter(d => d.depth > 0);
 
-        const paths = container.selectAll(".partition-arc").data(descendants, (d: any) => d.data.name);
-
-        const pathsEnter = paths
-            .enter()
-            .append("path")
-            .attr("class", "partition-arc")
+        const { enter, merged } = joinNodes(container, "path", "partition-arc", descendants);
+        enter.attr("stroke", "#fff").attr("stroke-width", 1).style("cursor", "pointer");
+        merged
             .attr("fill", d => colorScale(d.data.category || d.data.name))
-            .attr("stroke", "#fff")
-            .attr("stroke-width", 1)
-            .style("cursor", "pointer");
-
-        pathsEnter
-            .merge(paths as any)
             .transition()
             .duration(750)
             .attr("d", arc);
 
         // Add interaction
-        pathsEnter.merge(paths as any).on("click", (event, d) => {
+        merged.on("click", (event, d) => {
             if (config.onNodeClick) {
                 config.onNodeClick(d);
             }
         });
-
-        paths.exit().transition().duration(300).attr("opacity", 0).remove();
     }
 
     function renderIcicle(
@@ -939,19 +899,10 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
     ): void {
         const descendants = layout.descendants();
 
-        const rects = container.selectAll(".partition-rect").data(descendants, (d: any) => d.data.name);
-
-        const rectsEnter = rects
-            .enter()
-            .append("rect")
-            .attr("class", "partition-rect")
+        const { enter, merged } = joinNodes(container, "rect", "partition-rect", descendants);
+        enter.attr("stroke", "#fff").attr("stroke-width", 1).style("cursor", "pointer");
+        merged
             .attr("fill", d => colorScale(d.data.category || d.data.name))
-            .attr("stroke", "#fff")
-            .attr("stroke-width", 1)
-            .style("cursor", "pointer");
-
-        rectsEnter
-            .merge(rects as any)
             .transition()
             .duration(750)
             .attr("x", d => d.y0)
@@ -960,13 +911,11 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
             .attr("height", d => d.x1 - d.x0);
 
         // Add interaction
-        rectsEnter.merge(rects as any).on("click", (event, d) => {
+        merged.on("click", (event, d) => {
             if (config.onNodeClick) {
                 config.onNodeClick(d);
             }
         });
-
-        rects.exit().transition().duration(300).attr("opacity", 0).remove();
     }
 
     // ========================================================================
@@ -992,29 +941,20 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
         layout: d3.HierarchyPointNode<AdvancedHierarchicalData>,
         config: ClusterConfig
     ): void {
-        // Create cluster group
-        const clusterGroup = container.selectAll(".cluster-group").data([0]);
-
-        const clusterGroupEnter = clusterGroup.enter().append("g").attr("class", "cluster-group");
-
-        const clusterGroupMerged = clusterGroupEnter.merge(clusterGroup as any);
+        const group = container.selectAll(".cluster-group").data([0]).join("g").attr("class", "cluster-group");
 
         const descendants = layout.descendants();
         const links = layout.links();
 
         // Render links
-        const linkSelection = clusterGroupMerged
-            .selectAll(".cluster-link")
-            .data(links, (d: any) => `${d.source.data.name}-${d.target.data.name}`);
-
-        linkSelection
-            .enter()
-            .append("path")
+        group
+            .selectAll<SVGPathElement, (typeof links)[number]>(".cluster-link")
+            .data(links, d => nodeKey(d.target))
+            .join("path")
             .attr("class", "cluster-link")
             .attr("fill", "none")
-            .attr("stroke", config.linkColor || "#999")
             .attr("stroke-width", 1)
-            .merge(linkSelection as any)
+            .attr("stroke", config.linkColor || "#999")
             .transition()
             .duration(750)
             .attr(
@@ -1025,17 +965,10 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
                     .y(d => d.x || 0)
             );
 
-        linkSelection.exit().remove();
-
         // Render nodes
-        const nodeSelection = clusterGroupMerged.selectAll(".cluster-node").data(descendants, (d: any) => d.data.name);
+        const { enter: nodeEnter, merged: nodeMerged } = joinNodes(group, "g", "cluster-node", descendants);
 
-        const nodeEnter = nodeSelection.enter().append("g").attr("class", "cluster-node");
-
-        nodeEnter
-            .append("circle")
-            .attr("r", 5)
-            .attr("fill", config.nodeColor || "#69b3a2");
+        nodeEnter.append("circle").attr("r", 5);
 
         nodeEnter
             .append("text")
@@ -1044,14 +977,27 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
             .style("font-size", "12px")
             .text(d => d.data.name);
 
-        const nodeMerged = nodeEnter.merge(nodeSelection as any);
+        nodeMerged.select("circle").attr("fill", config.nodeColor || "#69b3a2");
+
+        // D3 places a fixed-size cluster around (0, 0). A caller-supplied group
+        // can position that origin itself. A bare SVG needs room for both sides.
+        if (container.node()?.localName === "svg") {
+            const [top, bottom] = d3.extent(descendants, d => d.x) as [number, number];
+            let right = 0;
+            nodeMerged.select<SVGTextElement>("text").each(function (d) {
+                const width = this.getComputedTextLength?.() || d.data.name.length * 7;
+                right = Math.max(right, d.y + 8 + width);
+            });
+            const pad = 10;
+            const scale = Math.min(1, config.width / (right + 2 * pad), config.height / (bottom - top + 2 * pad));
+            const y = config.height / 2 - (scale * (top + bottom)) / 2;
+            group.attr("transform", `translate(${scale * pad},${y}) scale(${scale})`);
+        }
 
         nodeMerged
             .transition()
             .duration(750)
             .attr("transform", d => `translate(${d.y},${d.x})`);
-
-        nodeSelection.exit().transition().duration(300).attr("opacity", 0).remove();
     }
 
     // ========================================================================
@@ -1059,16 +1005,9 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
     // ========================================================================
 
     function createPackLayout(data: AdvancedHierarchicalData, config: PackConfig): d3.HierarchyCircularNode<AdvancedHierarchicalData> {
-        // Create hierarchy
-        const root = d3
-            .hierarchy(data)
-            .sum(config.sizeAccessor || (d => d.value || 0))
-            .sort((a, b) => (b.value || 0) - (a.value || 0));
+        const root = weightedHierarchy(data, config.sizeAccessor);
 
-        // Create pack layout
-        const pack = d3.pack<AdvancedHierarchicalData>().size([config.width, config.height]).padding(config.padding);
-
-        return pack(root);
+        return packHierarchy(root, [config.width, config.height], config.padding);
     }
 
     function renderPack(
@@ -1078,19 +1017,11 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
     ): void {
         const colorScale = config.colorScale || d3.scaleOrdinal(d3.schemeCategory10);
 
-        // Create pack group
-        const packGroup = container.selectAll(".pack-group").data([0]);
-
-        const packGroupEnter = packGroup.enter().append("g").attr("class", "pack-group");
-
-        const packGroupMerged = packGroupEnter.merge(packGroup as any);
+        const group = container.selectAll(".pack-group").data([0]).join("g").attr("class", "pack-group");
 
         const descendants = layout.descendants().filter(d => d.depth > 0);
 
-        // Create circles for nodes
-        const nodes = packGroupMerged.selectAll(".pack-node").data(descendants, (d: any) => d.data.name);
-
-        const nodesEnter = nodes.enter().append("g").attr("class", "pack-node");
+        const { enter: nodesEnter, merged: nodesMerged } = joinNodes(group, "g", "pack-node", descendants);
 
         // Add circles
         nodesEnter.append("circle").attr("class", "pack-circle").style("cursor", "pointer");
@@ -1104,8 +1035,6 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
             .style("font-size", "10px")
             .style("fill", "#333")
             .style("pointer-events", "none");
-
-        const nodesMerged = nodesEnter.merge(nodes as any);
 
         // Update positions and attributes
         nodesMerged
@@ -1147,8 +1076,6 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
                     .attr("opacity", 0.7)
                     .attr("stroke-width", 1);
             });
-
-        nodes.exit().transition().duration(300).attr("opacity", 0).remove();
     }
 
     // ========================================================================
@@ -1208,15 +1135,17 @@ export function createHierarchicalLayoutSystem(): HierarchicalLayoutSystem {
     }
 
     function calculateHierarchicalMetrics(node: d3.HierarchyNode<AdvancedHierarchicalData>): any {
+        const leaves = node.leaves();
+        const totalValue = d3.sum(leaves, leaf => leaf.value ?? leaf.data.value ?? 0);
         return {
             depth: node.depth,
             height: node.height,
             value: node.value,
-            leafCount: node.leaves().length,
+            leafCount: leaves.length,
             descendants: node.descendants().length,
             ancestors: node.ancestors().length,
-            totalValue: node.descendants().reduce((sum, d) => sum + (d.value || 0), 0),
-            averageValue: node.value && node.leaves().length ? node.value / node.leaves().length : 0,
+            totalValue,
+            averageValue: totalValue / leaves.length,
         };
     }
 

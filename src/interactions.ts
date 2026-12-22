@@ -91,8 +91,12 @@ export function createAdvancedInteractionSystem(
 ): InteractionSystem {
     // Internal state
     let dragBehavior: d3.DragBehavior<any, any, any> | null = null;
-    let enhancedHoverEnabled: boolean = false;
-    let currentSimulation: d3.Simulation<any, any> | null = null;
+    let dragConstraints: DragConfig["constraints"];
+    const gestures = new Map<string | number, { bar: SVGElement; restore: () => void }>();
+    let hoverConfig: VoronoiConfig | null = null;
+    let restoreHover: (() => void) | undefined;
+    type SimulationState = { simulation: d3.Simulation<any, any>; config: ForceSimulationConfig };
+    let currentSimulation: SimulationState | null = null;
     let currentData: any[] = [];
     const eventListeners: Map<string, ((...args: any[]) => any)[]> = new Map();
 
@@ -106,11 +110,14 @@ export function createAdvancedInteractionSystem(
             return;
         }
 
-        // Create drag behavior
+        dragConstraints = config.constraints;
         dragBehavior = drag<any, any>()
-            .on("start", (event, d) => {
-                // Visual feedback on drag start
-                d3.select(event.sourceEvent.target).raise().attr("stroke", "#ff6b6b").attr("stroke-width", 2);
+            .on("start", function (event, d) {
+                // The pointer may leave the bar after the gesture starts.
+                const bar = this.classList.contains("hover-zone") ? findBar(d) : this;
+                if (!bar || !d) return;
+                clearHover();
+                gestures.set(event.identifier, { bar, restore: emphasize(bar, false) });
 
                 if (config.onDragStart) {
                     config.onDragStart(event, d);
@@ -119,8 +126,10 @@ export function createAdvancedInteractionSystem(
                 trigger("dragStart", { event, data: d });
             })
             .on("drag", (event, d) => {
-                const bar = d3.select(event.sourceEvent.target);
-                let newValue = d.value || 0;
+                const gesture = gestures.get(event.identifier);
+                if (!gesture) return;
+                const bar = d3.select(gesture.bar);
+                let newValue = barValue(d);
 
                 // Handle axis constraints
                 if (config.axis === "vertical" || config.axis === "both") {
@@ -128,20 +137,18 @@ export function createAdvancedInteractionSystem(
                     newValue = yScale.invert(newY);
 
                     // Apply constraints
-                    if (config.constraints) {
-                        const { minValue, maxValue, snapToGrid, gridSize } = config.constraints;
-
-                        if (minValue !== undefined) newValue = Math.max(minValue, newValue);
-                        if (maxValue !== undefined) newValue = Math.min(maxValue, newValue);
-
-                        if (snapToGrid && gridSize) {
+                    if (dragConstraints) {
+                        const { minValue, maxValue, snapToGrid, gridSize } = dragConstraints;
+                        if (snapToGrid && gridSize && gridSize > 0) {
                             newValue = Math.round(newValue / gridSize) * gridSize;
                         }
+                        if (minValue !== undefined) newValue = Math.max(minValue, newValue);
+                        if (maxValue !== undefined) newValue = Math.min(maxValue, newValue);
                     }
 
                     // Update visual position
                     const barHeight = Math.abs(yScale(0) - yScale(newValue));
-                    const barY = newValue >= 0 ? yScale(newValue) : yScale(0);
+                    const barY = Math.min(yScale(newValue), yScale(0));
 
                     bar.attr("y", barY).attr("height", barHeight);
 
@@ -157,7 +164,8 @@ export function createAdvancedInteractionSystem(
                     const newX = event.x;
                     // Implementation for horizontal dragging/reordering
                     const barWidth = parseFloat(bar.attr("width") || "0");
-                    bar.attr("transform", `translate(${newX - barWidth / 2}, 0)`);
+                    const origin = parseFloat(bar.attr("x") || "0");
+                    bar.attr("transform", `translate(${newX - origin - barWidth / 2}, 0)`);
                 }
 
                 if (config.onDrag) {
@@ -167,8 +175,11 @@ export function createAdvancedInteractionSystem(
                 trigger("drag", { event, data: d, newValue });
             })
             .on("end", (event, d) => {
-                // Remove visual feedback
-                d3.select(event.sourceEvent.target).attr("stroke", null).attr("stroke-width", null);
+                const gesture = gestures.get(event.identifier);
+                if (!gesture) return;
+                gesture.restore();
+                gestures.delete(event.identifier);
+                if (hoverConfig) renderHover(hoverConfig);
 
                 if (config.onDragEnd) {
                     config.onDragEnd(event, d);
@@ -177,22 +188,27 @@ export function createAdvancedInteractionSystem(
                 trigger("dragEnd", { event, data: d });
             });
 
-        // Apply drag behavior to all bars
-        container.selectAll(".bar").call(dragBehavior);
+        bindDrag();
 
         trigger("dragEnabled", config);
     }
 
+    function bindDrag(): void {
+        if (dragBehavior) container.selectAll(".bar, .hover-zone").call(dragBehavior);
+    }
+
     function disableDrag(): void {
         if (dragBehavior) {
-            container.selectAll(".bar").on(".drag", null);
+            container.selectAll(".bar, .hover-zone").on(".drag", null);
+            for (const gesture of gestures.values()) gesture.restore();
+            gestures.clear();
             dragBehavior = null;
             trigger("dragDisabled");
         }
     }
 
     function updateDragConstraints(constraints: DragConfig["constraints"]): void {
-        // Constraints are checked during drag events
+        dragConstraints = constraints;
         trigger("dragConstraintsUpdated", constraints);
     }
 
@@ -201,12 +217,30 @@ export function createAdvancedInteractionSystem(
     // ========================================================================
 
     function enableEnhancedHover(config: VoronoiConfig): void {
-        if (!config || !config.enabled || currentData.length === 0) {
+        if (!config || !config.enabled) {
             disableEnhancedHover();
             return;
         }
 
-        enhancedHoverEnabled = true;
+        hoverConfig = { ...config };
+        renderHover(hoverConfig);
+        trigger("enhancedHoverEnabled", config);
+    }
+
+    function renderHover(config: VoronoiConfig): void {
+        clearHover();
+        if (currentData.length === 0) {
+            container.selectAll(".enhanced-hover-group").remove();
+            return;
+        }
+        const [[x0, y0], [x1, y1]] = config.extent ?? defaultExtent();
+        const clipX = (x: number) => Math.max(Math.min(x0, x1), Math.min(Math.max(x0, x1), x));
+        const clipY = (y: number) => Math.max(Math.min(y0, y1), Math.min(Math.max(y0, y1), y));
+        // A band may expand into padding, but never into the neighboring bar.
+        const halfStep = "step" in xScale ? xScale.step() / 2 : Infinity;
+        const halfWidth = (d: any) => Math.min(halfStep, getBarWidth(d) * 0.75);
+        const left = (d: any) => clipX(getBarCenterX(d) - halfWidth(d));
+        const top = (d: any) => clipY(Math.min(yScale(barValue(d)), yScale(0)) - 10);
 
         // Create enhanced hover zones around bars
         const hoverGroup = container.selectAll(".enhanced-hover-group").data([0]);
@@ -223,21 +257,24 @@ export function createAdvancedInteractionSystem(
             .append("rect")
             .attr("class", "hover-zone")
             .merge(zones as any)
-            .attr("x", d => getBarCenterX(d) - getBarWidth(d) * 0.75)
-            .attr("y", d => Math.min(getBarCenterY(d), yScale(0)) - 10)
-            .attr("width", d => getBarWidth(d) * 1.5)
-            .attr("height", d => Math.abs(yScale(0) - getBarCenterY(d)) + 20)
-            .style("fill", "transparent")
+            .attr("x", left)
+            .attr("y", top)
+            .attr("width", d => clipX(getBarCenterX(d) + halfWidth(d)) - left(d))
+            .attr("height", d => clipY(Math.max(yScale(barValue(d)), yScale(0)) + 10) - top(d))
+            .style("fill", config.showCells ? "currentColor" : "transparent")
+            .style("fill-opacity", config.cellOpacity ?? 0.1)
             .style("pointer-events", "all")
             .on("mouseenter", function (event, d) {
-                highlightBar(d);
+                clearHover();
+                const bar = findBar(d);
+                if (bar && !gestures.size) restoreHover = emphasize(bar, true);
                 if (config.onCellEnter) {
                     config.onCellEnter(event, d);
                 }
                 trigger("enhancedHoverEnter", { event, data: d });
             })
             .on("mouseleave", function (event, d) {
-                unhighlightBar(d);
+                clearHover();
                 if (config.onCellLeave) {
                     config.onCellLeave(event, d);
                 }
@@ -251,31 +288,20 @@ export function createAdvancedInteractionSystem(
             });
 
         zones.exit().remove();
-
-        trigger("enhancedHoverEnabled", config);
+        bindDrag();
     }
 
     function disableEnhancedHover(): void {
-        try {
-            // Only attempt to remove elements if container has proper D3 methods
-            if (container && container.selectAll && typeof container.selectAll === "function") {
-                const selection = container.selectAll(".enhanced-hover-group");
-                if (selection && selection.remove && typeof selection.remove === "function") {
-                    selection.remove();
-                }
-            }
-        } catch (error) {
-            // Silently handle any DOM manipulation errors in test environment
-        }
-        enhancedHoverEnabled = false;
+        clearHover();
+        if (hoverConfig) container.selectAll(".enhanced-hover-group").remove();
+        hoverConfig = null;
         trigger("enhancedHoverDisabled");
     }
 
     function updateHoverExtent(extent: [[number, number], [number, number]]): void {
-        if (enhancedHoverEnabled) {
-            // Re-enable with current data
-            const currentConfig = { enabled: true, extent };
-            enableEnhancedHover(currentConfig);
+        if (hoverConfig) {
+            hoverConfig.extent = extent;
+            renderHover(hoverConfig);
         }
     }
 
@@ -283,104 +309,76 @@ export function createAdvancedInteractionSystem(
     // FORCE SIMULATION FOR DYNAMIC LAYOUTS (d3.forceSimulation)
     // ========================================================================
 
-    function startForceSimulation(config: ForceSimulationConfig): d3.Simulation<any, any> {
-        if (!config || !config.enabled || currentData.length === 0) {
-            return forceSimulation<any, any>([]);
-        }
-
-        // Stop any existing simulation
-        stopForceSimulation();
-
-        // Create new simulation
-        currentSimulation = forceSimulation(currentData);
-
-        // Add forces based on configuration
-        if (config.forces.collision) {
-            currentSimulation.force(
-                "collision",
-                forceCollide()
-                    .radius(d => getBarWidth(d) / 2 + 5)
-                    .strength(config.strength.collision || 0.7)
-            );
-        }
-
-        if (config.forces.centering) {
-            const centerX = (xScale.range()[0] + xScale.range()[1]) / 2;
-            const centerY = (yScale.range()[0] + yScale.range()[1]) / 2;
-            currentSimulation.force("center", forceCenter(centerX, centerY).strength(config.strength.centering || 0.1));
-        }
-
-        if (config.forces.positioning) {
-            currentSimulation.force("x", d3.forceX(d => getBarCenterX(d)).strength(config.strength.positioning || 0.5));
-            currentSimulation.force("y", d3.forceY(d => getBarCenterY(d)).strength(config.strength.positioning || 0.5));
-        }
-
-        if (config.forces.links && currentData.length > 1) {
-            // Create links between consecutive bars
-            const links = currentData.slice(1).map((d, i) => ({
-                source: currentData[i],
-                target: d,
-            }));
-
-            currentSimulation.force(
+    function configureForces({ simulation, config }: SimulationState): void {
+        const { forces, strength = {} } = config;
+        const [left, right] = xScale.range();
+        const [bottom, top] = yScale.range();
+        simulation.force(
+            "collision",
+            forces.collision
+                ? forceCollide()
+                      .radius(d => getBarWidth(d) / 2 + 5)
+                      .strength(strength.collision ?? 0.7)
+                : null
+        );
+        simulation.force(
+            "center",
+            forces.centering ? forceCenter((left + right) / 2, (bottom + top) / 2).strength(strength.centering ?? 0.1) : null
+        );
+        simulation.force("x", forces.positioning ? d3.forceX(getBarCenterX).strength(strength.positioning ?? 0.5) : null);
+        simulation.force("y", forces.positioning ? d3.forceY(getBarCenterY).strength(strength.positioning ?? 0.5) : null);
+        if (forces.links && currentData.length > 1) {
+            const links = currentData.slice(1).map((target, i) => ({ source: currentData[i], target }));
+            simulation.force(
                 "link",
                 d3
                     .forceLink(links)
                     .distance(50)
-                    .strength(config.strength.links || 0.3)
+                    .strength(strength.links ?? 0.3)
             );
+        } else {
+            simulation.force("link", null);
         }
+    }
 
-        // Set up tick handler
-        currentSimulation.on("tick", () => {
+    function startForceSimulation(config: ForceSimulationConfig): d3.Simulation<any, any> {
+        stopForceSimulation();
+        if (!config?.enabled || currentData.length === 0) return forceSimulation<any, any>([]).stop();
+
+        const simulation = forceSimulation<any, any>(currentData);
+        const state = { simulation, config: { ...config } };
+        currentSimulation = state;
+        configureForces(state);
+        simulation.on("tick", () => {
+            if (currentSimulation !== state) return;
             updateBarPositions();
-            if (config.onTick && currentSimulation) {
-                config.onTick(currentSimulation);
-            }
-            trigger("forceTick", currentSimulation);
+            config.onTick?.(simulation);
+            trigger("forceTick", simulation);
         });
-
-        // Set up end handler
-        currentSimulation.on("end", () => {
-            if (config.onEnd && currentSimulation) {
-                config.onEnd(currentSimulation);
-            }
-            trigger("forceEnd", currentSimulation);
+        simulation.on("end", () => {
+            if (currentSimulation !== state) return;
+            currentSimulation = null;
+            config.onEnd?.(simulation);
+            trigger("forceEnd", simulation);
         });
-
-        // Set alpha decay for animation duration
-        if (config.duration) {
-            const targetAlpha = 0.001;
-            const decay = 1 - Math.pow(targetAlpha, 1 / config.duration);
-            currentSimulation.alphaDecay(decay);
-        }
-
+        if (config.duration) simulation.alphaDecay(1 - Math.pow(simulation.alphaMin(), 1 / config.duration));
         trigger("forceSimulationStarted", config);
-        return currentSimulation;
+        return simulation;
     }
 
     function stopForceSimulation(): void {
-        if (currentSimulation) {
-            currentSimulation.stop();
-            currentSimulation = null;
-            trigger("forceSimulationStopped");
-        }
+        if (!currentSimulation) return;
+        currentSimulation.simulation.stop();
+        currentSimulation = null;
+        trigger("forceSimulationStopped");
     }
 
     function updateForces(forces: ForceSimulationConfig["forces"]): void {
-        if (currentSimulation) {
-            // Update or remove forces based on configuration
-            if (!forces.collision) currentSimulation.force("collision", null);
-            if (!forces.centering) currentSimulation.force("center", null);
-            if (!forces.positioning) {
-                currentSimulation.force("x", null);
-                currentSimulation.force("y", null);
-            }
-            if (!forces.links) currentSimulation.force("link", null);
-
-            currentSimulation.alpha(1).restart();
-            trigger("forcesUpdated", forces);
-        }
+        if (!currentSimulation) return;
+        currentSimulation.config.forces = forces;
+        configureForces(currentSimulation);
+        currentSimulation.simulation.alpha(1).restart();
+        trigger("forcesUpdated", forces);
     }
 
     // ========================================================================
@@ -392,9 +390,6 @@ export function createAdvancedInteractionSystem(
         disableDrag();
         disableEnhancedHover();
         stopForceSimulation();
-
-        const xRange = (xScale as any).range() || [0, 800];
-        const yRange = (yScale as any).range() || [400, 0];
 
         switch (mode) {
             case "drag":
@@ -408,10 +403,7 @@ export function createAdvancedInteractionSystem(
             case "voronoi":
                 enableEnhancedHover({
                     enabled: true,
-                    extent: [
-                        [0, 0],
-                        [xRange[1], yRange[0]],
-                    ],
+                    extent: defaultExtent(),
                 });
                 break;
 
@@ -427,10 +419,7 @@ export function createAdvancedInteractionSystem(
             case "combined":
                 enableEnhancedHover({
                     enabled: true,
-                    extent: [
-                        [0, 0],
-                        [xRange[1], yRange[0]],
-                    ],
+                    extent: defaultExtent(),
                 });
                 enableDrag({
                     enabled: true,
@@ -450,7 +439,7 @@ export function createAdvancedInteractionSystem(
     function getActiveInteractions(): string[] {
         const active: string[] = [];
         if (dragBehavior) active.push("drag");
-        if (enhancedHoverEnabled) active.push("hover");
+        if (hoverConfig && currentData.length) active.push("hover");
         if (currentSimulation) active.push("force");
         return active;
     }
@@ -492,9 +481,21 @@ export function createAdvancedInteractionSystem(
         }
     }
 
+    function defaultExtent(): VoronoiConfig["extent"] {
+        const [x0, x1] = xScale.range();
+        const [y0, y1] = yScale.range();
+        return [
+            [Math.min(x0, x1), Math.min(y0, y1)],
+            [Math.max(x0, x1), Math.max(y0, y1)],
+        ];
+    }
+
+    function barValue(d: any): number {
+        return d.value ?? d.stacks?.[0]?.value ?? 0;
+    }
+
     function getBarCenterY(d: any): number {
-        const value = d.value || (d.stacks && d.stacks[0] ? d.stacks[0].value : 0);
-        return yScale(value / 2);
+        return yScale(barValue(d) / 2);
     }
 
     function getBarWidth(_d: any): number {
@@ -505,38 +506,42 @@ export function createAdvancedInteractionSystem(
         return 40; // Default width for linear scales
     }
 
-    function highlightBar(data: any): void {
-        container
-            .selectAll(".bar")
-            .filter((d: any) => d === data)
-            .transition()
-            .duration(150)
-            .attr("opacity", 0.8)
-            .attr("stroke", "#ff6b6b")
-            .attr("stroke-width", 2);
+    function findBar(data: any) {
+        return container
+            .selectAll<SVGElement, unknown>(".bar")
+            .filter(d => d === data)
+            .node();
     }
 
-    function unhighlightBar(data: any): void {
-        container
-            .selectAll(".bar")
-            .filter((d: any) => d === data)
-            .transition()
-            .duration(150)
-            .attr("opacity", 1)
-            .attr("stroke", null)
-            .attr("stroke-width", null);
+    function emphasize(element: SVGElement, hover: boolean) {
+        const bar = d3.select(element);
+        const stroke = bar.attr("stroke");
+        const width = bar.attr("stroke-width");
+        const opacity = bar.attr("opacity");
+        bar.attr("stroke", "#ff6b6b").attr("stroke-width", 2);
+        if (hover) bar.attr("opacity", 0.8);
+        return () => {
+            bar.attr("stroke", stroke).attr("stroke-width", width);
+            if (hover) bar.attr("opacity", opacity);
+        };
+    }
+
+    function clearHover(): void {
+        restoreHover?.();
+        restoreHover = undefined;
     }
 
     function updateBarPositions(): void {
-        if (!forceSimulation) return;
-
         container
-            .selectAll(".bar")
+            .selectAll<SVGGraphicsElement, unknown>(".bar")
             .data(currentData)
-            .attr("transform", (d: any) => {
-                const x = (d as any).x || getBarCenterX(d);
-                const y = (d as any).y || getBarCenterY(d);
-                return `translate(${x - getBarWidth(d) / 2}, ${y})`;
+            .attr("transform", function (d) {
+                // Simulation coordinates describe centers. Preserve each bar's original geometry.
+                const cx = Number(this.getAttribute("x")) + Number(this.getAttribute("width") ?? getBarWidth(d)) / 2;
+                const cy = Number(this.getAttribute("y")) + Number(this.getAttribute("height")) / 2;
+                const x = d.x ?? getBarCenterX(d);
+                const y = d.y ?? getBarCenterY(d);
+                return `translate(${x - cx}, ${y - cy})`;
             });
     }
 
@@ -548,22 +553,15 @@ export function createAdvancedInteractionSystem(
     function updateData(data: any[]): void {
         currentData = data;
 
-        // Update active interactions with new data
-        if (enhancedHoverEnabled) {
-            const config = {
-                enabled: true,
-                extent: [
-                    [0, 0],
-                    [800, 600],
-                ] as [[number, number], [number, number]],
-            };
-            enableEnhancedHover(config);
-        }
+        if (hoverConfig) renderHover(hoverConfig);
+        else bindDrag();
 
-        if (currentSimulation) {
-            currentSimulation.nodes(data);
-            currentSimulation.alpha(1).restart();
-        }
+        if (!currentSimulation) return;
+        if (!data.length) return stopForceSimulation();
+        // A D3 link retains references to its original source and target objects.
+        currentSimulation.simulation.force("link", null).nodes(data);
+        configureForces(currentSimulation);
+        currentSimulation.simulation.alpha(1).restart();
     }
 
     return {

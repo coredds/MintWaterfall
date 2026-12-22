@@ -247,6 +247,31 @@ describe("rendering", () => {
         expect(el.querySelectorAll("line.connector")).toHaveLength(3);
     });
 
+    test("time scales reserve a separate position for the total and preserve date spacing", () => {
+        const rows = ["2026-01-01", "2026-01-03", "2026-01-07"].map(label => ({ label, stacks: [{ value: 2 }] }));
+        const { chart, el, svg } = render(rows, c => c.scaleType("time").showTotal(true).totalLabel("Net").showTrendLine(true));
+        const xs = bars(el).map(g => Number(g.getAttribute("transform")!.slice("translate(".length).split(",")[0]));
+        const width = Number(el.querySelector("rect.waterfall-bar")!.getAttribute("width"));
+        expect(xs).toHaveLength(4);
+        expect(xs[2] - xs[1]).toBeCloseTo(2 * (xs[1] - xs[0]));
+        expect(xs[0]).toBeGreaterThanOrEqual(chart.margin().left);
+        expect(xs[3]).toBeGreaterThan(xs[2] + width);
+        expect(xs[3] + width).toBeLessThanOrEqual(chart.width() - chart.margin().right);
+        expect(svg.innerHTML).not.toMatch(/NaN|undefined/);
+        expect(svg.querySelector(".x-axis")!.textContent).toContain("Net");
+        chart.showTotal(false);
+        d3.select(el).call(chart);
+        expect(bars(el)).toHaveLength(3);
+        expect(svg.querySelector(".x-axis")!.textContent).not.toContain("Net");
+    });
+
+    test("a single dated bar and a generated total have distinct finite positions", () => {
+        const { el } = render([{ label: "2024-02-29", stacks: [{ value: 7 }] }], c => c.scaleType("time").showTotal(true));
+        const [item, total] = bars(el);
+        expect(total.getAttribute("transform")).toMatch(/^translate\([\d.]+,0\)$/);
+        expect(total.getAttribute("transform")).not.toBe(item.getAttribute("transform"));
+    });
+
     test("rotates x labels that cannot be wrapped", () => {
         const data = Array.from({ length: 10 }, (_, i) => ({ label: `Supercalifragilistic${i}`, stacks: [{ value: 10 }] }));
         const { el } = render(data);
@@ -285,9 +310,40 @@ describe("accessibility", () => {
         first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
         expect(document.activeElement).toBe(second);
     });
+
+    test("keyboard order follows the new data order after a keyed update", () => {
+        const { chart, el } = render(PL);
+        const [first, second] = bars(el);
+        d3.select(el)
+            .datum([PL[1], PL[0], ...PL.slice(2)])
+            .call(chart);
+        expect(bars(el)[0]).toBe(second);
+        second.focus();
+        second.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+        expect(document.activeElement).toBe(first);
+    });
 });
 
 describe("events", () => {
+    test("destroy detaches chart handlers and leaves the bars reusable", () => {
+        const clicks = jest.fn();
+        const { el, chart } = render(PL, c => c.enableTooltips(true).on("barClick", clicks));
+        const first = bars(el)[0];
+        const externalClick = jest.fn();
+        d3.select(first).on("click.consumer", externalClick);
+        chart.destroy();
+        first.dispatchEvent(new MouseEvent("mouseenter"));
+        first.dispatchEvent(new MouseEvent("click"));
+        expect(document.querySelector(".mintwaterfall-tooltip")).toBeNull();
+        expect(clicks).not.toHaveBeenCalled();
+        expect(externalClick).toHaveBeenCalledTimes(1);
+        d3.select(el).call(chart);
+        const clip = el.querySelector("clipPath")!;
+        expect(el.querySelector(".chart-group")!.getAttribute("clip-path")).toBe(`url(#${clip.id})`);
+        bars(el)[0].dispatchEvent(new MouseEvent("click"));
+        expect(clicks).toHaveBeenCalledTimes(1);
+    });
+
     test("barClick fires on click and on Enter with the bar datum", () => {
         const handler = jest.fn();
         const { el } = render(PL, c => c.on("barClick", handler));
@@ -340,6 +396,40 @@ describe("tooltips", () => {
 });
 
 describe("brush and zoom", () => {
+    test("brush options control the interaction area and resize handles", () => {
+        const { el, chart } = render(PL, c =>
+            c.enableBrush(true).brushOptions({
+                extent: [
+                    [75, 40],
+                    [375, 205],
+                ],
+                handleSize: 14,
+            })
+        );
+        const overlay = el.querySelector(".brush-layer .overlay")!;
+        expect(["x", "y", "width", "height"].map(name => Number(overlay.getAttribute(name)))).toEqual([75, 40, 300, 165]);
+        const mouse = (type: string, clientX: number) => new MouseEvent(type, { clientX, clientY: 50, view: window, bubbles: true });
+        overlay.dispatchEvent(mouse("mousedown", 90));
+        window.dispatchEvent(mouse("mousemove", 250));
+        window.dispatchEvent(mouse("mouseup", 250));
+        expect(el.querySelector(".handle--e")?.getAttribute("width")).toBe("14");
+
+        d3.select(el).datum(PL).call(chart.enableBrush(false));
+        d3.select(el).datum(PL).call(chart.enableBrush(true));
+        expect(d3.brushSelection(el.querySelector(".brush-layer")!)).toBeNull();
+    });
+
+    test("destroy leaves a supplied SVG's own zoom listeners alone when chart zoom is off", () => {
+        const svg = d3.select(mount()).append("svg");
+        const wheel = jest.fn();
+        svg.on("wheel.zoom", wheel);
+        const chart = waterfallChart().duration(0);
+        svg.datum(PL).call(chart);
+        chart.destroy();
+        svg.dispatch("wheel");
+        expect(wheel).toHaveBeenCalledTimes(1);
+    });
+
     test("brush layer is created only when enabled", () => {
         const { el } = render(PL, c => c.enableBrush(true));
         expect(el.querySelector(".brush-layer .overlay")).not.toBeNull();
@@ -356,6 +446,83 @@ describe("brush and zoom", () => {
             .datum(PL)
             .call(chart as any);
         expect(((svg as any).__on || []).some((l: any) => l.name === "zoom")).toBe(false);
+    });
+});
+
+describe("scheduled chart updates", () => {
+    const originals = new Map<string, PropertyDescriptor | undefined>();
+
+    function replaceWindowProperty(name: string, value: unknown) {
+        originals.set(name, Object.getOwnPropertyDescriptor(window, name));
+        Object.defineProperty(window, name, { value, writable: true, configurable: true });
+    }
+
+    function zoom(svg: SVGSVGElement) {
+        svg.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, clientX: 120, clientY: 60, view: window, cancelable: true }));
+    }
+
+    beforeEach(() => {
+        jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+        for (const [name, original] of originals) {
+            if (original) Object.defineProperty(window, name, original);
+            else Reflect.deleteProperty(window, name);
+        }
+        originals.clear();
+        jest.useRealTimers();
+    });
+
+    test("wheel bursts render once and retain the responsive container until destroy", () => {
+        const observe = jest.fn();
+        const disconnect = jest.fn();
+        let resize: (width: number) => void;
+        replaceWindowProperty(
+            "ResizeObserver",
+            jest.fn(callback => {
+                resize = width => callback([{ contentRect: { width } }]);
+                return { observe, disconnect };
+            })
+        );
+
+        const update = jest.fn();
+        const { el, svg, chart } = render(PL, c => c.enableZoom(true).responsive(true).on("chartUpdate", update));
+        expect(observe).toHaveBeenCalledWith(el);
+        update.mockClear();
+        zoom(svg);
+        zoom(svg);
+        expect(update).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(20);
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(d3.zoomTransform(svg).k).toBeGreaterThan(1);
+        expect(disconnect).not.toHaveBeenCalled();
+
+        Object.defineProperty(el, "clientWidth", { value: 720 });
+        resize!(680);
+        resize!(720);
+        jest.advanceTimersByTime(20);
+        expect(svg.getAttribute("width")).toBe("720");
+        expect(update).toHaveBeenCalledTimes(2);
+        expect(observe).toHaveBeenCalledTimes(1);
+
+        resize!(760);
+        zoom(svg);
+        chart.destroy();
+        jest.advanceTimersByTime(200);
+        expect(disconnect).toHaveBeenCalledTimes(1);
+        expect(update).toHaveBeenCalledTimes(2);
+    });
+
+    test("destroy cancels the timer used when animation frames are unavailable", () => {
+        replaceWindowProperty("requestAnimationFrame", undefined);
+        replaceWindowProperty("cancelAnimationFrame", undefined);
+        const update = jest.fn();
+        const { svg, chart } = render(PL, c => c.enableZoom(true).on("chartUpdate", update));
+        zoom(svg);
+        chart.destroy();
+        jest.advanceTimersByTime(200);
+        expect(update).toHaveBeenCalledTimes(1);
     });
 });
 
@@ -387,9 +554,112 @@ describe("export", () => {
         const { chart } = render(PL, c => c.enableExport(false));
         await expect(chart.export("svg")).rejects.toThrow(/disabled/);
     });
+
+    test("destroy releases the previous render for export", async () => {
+        const { chart } = render(PL);
+        chart.destroy();
+        await expect(chart.export("csv")).rejects.toThrow(/render the chart/);
+    });
 });
 
 describe("validation", () => {
+    test("empty data also clears a previous render error", () => {
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            const { el, chart } = render(PL, c => c.scaleType("time"));
+            expect(el.querySelector(".mw-error")).not.toBeNull();
+            d3.select(el).datum([]).call(chart);
+            expect(el.querySelector(".mw-error")).toBeNull();
+        } finally {
+            error.mockRestore();
+            warn.mockRestore();
+        }
+    });
+
+    test("an empty update clears only the targeted chart and its pending export", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            const { chart, el } = render(PL);
+            const second = mount();
+            d3.select(second).datum(PL).call(chart);
+            d3.select(second).datum([]).call(chart);
+            expect(bars(second)).toHaveLength(0);
+            expect(bars(el)).toHaveLength(PL.length);
+            await expect(chart.export("csv")).rejects.toThrow(/render the chart/);
+            d3.select(second).datum(PL).call(chart);
+            expect(bars(second)).toHaveLength(PL.length);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    test("clearing a supplied SVG preserves its unrelated content", () => {
+        const svg = d3.select(mount()).append("svg");
+        svg.append("desc").text("Supplied description");
+        const chart = waterfallChart().duration(0);
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            svg.datum(PL).call(chart);
+            svg.datum([]).call(chart);
+            expect(svg.selectAll(".bar-group").size()).toBe(0);
+            expect(svg.select("desc").text()).toBe("Supplied description");
+            expect(svg.attr("aria-label")).toBeNull();
+        } finally {
+            warn.mockRestore();
+        }
+    });
+
+    test("duplicate labels and colliding total labels cannot silently overlap", () => {
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+            const { el, chart } = render(PL);
+            d3.select(el).datum([PL[0], PL[1], PL[0]]).call(chart);
+            expect(bars(el)).toHaveLength(0);
+            expect(error).toHaveBeenCalledWith(expect.stringMatching(/unique/i));
+            chart.showTotal(true).totalLabel(PL[0].label);
+            d3.select(el).datum(PL).call(chart);
+            expect(bars(el)).toHaveLength(0);
+            chart.totalLabel("Net");
+            d3.select(el).call(chart);
+            expect(bars(el)).toHaveLength(PL.length + 1);
+        } finally {
+            error.mockRestore();
+        }
+    });
+
+    test("an invalid date cannot discard unrelated SVG content or leave a stale export", async () => {
+        const el = mount();
+        const icon = d3.select(el).append("svg").append("path").node()!;
+        const chart = waterfallChart().duration(0).scaleType("time");
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+            const target = d3.select(el);
+            target.datum([{ label: "2026-04-02", stacks: [{ value: 1 }] }]).call(chart);
+            target.datum([{ label: "invalid", stacks: [{ value: 2 }] }]).call(chart);
+            expect(el.contains(icon)).toBe(true);
+            expect(bars(el)).toHaveLength(0);
+            await expect(chart.export("json")).rejects.toThrow(/render the chart/);
+            target.datum([{ label: "2026-04-03", stacks: [{ value: 3 }] }]).call(chart);
+            expect(bars(el)).toHaveLength(1);
+            expect(el.textContent).not.toMatch(/chart error/i);
+        } finally {
+            error.mockRestore();
+        }
+    });
+
+    test("identical instants on a time axis cannot silently overlap", () => {
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+            const rows = ["2026-03-01T00:00Z", "2026-03-01T01:00+01:00"].map(label => ({ label, stacks: [{ value: 1 }] }));
+            const { el } = render(rows, chart => chart.scaleType("time"));
+            expect(bars(el)).toHaveLength(0);
+            expect(error).toHaveBeenCalled();
+        } finally {
+            error.mockRestore();
+        }
+    });
+
     test("rejects malformed data without rendering", () => {
         const spy = jest.spyOn(console, "error").mockImplementation(() => {});
         const { el } = render([{ label: "A", stacks: [{ value: "x" as any }] }]);
@@ -652,7 +922,7 @@ describe("horizontal orientation", () => {
         first.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
         expect(document.activeElement).toBe(second);
         second.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-        expect(click.mock.calls[0][1].label).toBe("Cost of sales");
+        expect(click).toHaveBeenCalledWith(expect.any(KeyboardEvent), expect.objectContaining({ label: "Cost of sales" }));
     });
 
     test("confidence bands and milestones are ignored with a warning", () => {
@@ -772,6 +1042,32 @@ describe("confidence bands", () => {
 });
 
 describe("milestones", () => {
+    test("updates hide milestones whose bars disappear and restore them if those bars return", () => {
+        const { el, chart } = render(PL, c => c.enableMilestones(true).addMilestone({ label: "Revenue", value: 8000, type: "target" }));
+        const target = d3.select(el);
+        expect(el.querySelectorAll(".milestone-marker")).toHaveLength(1);
+        target.datum(PL.slice(1)).call(chart);
+        expect(el.querySelector(".milestone-marker")).toBeNull();
+        target.datum(PL).call(chart);
+        expect(el.querySelectorAll(".milestone-marker")).toHaveLength(1);
+    });
+
+    test("time scales skip unmatched and nonfinite milestones and position a milestone at the total", () => {
+        const rows = [{ label: "2026-01-01", stacks: [{ value: 20 }] }];
+        const { el } = render(rows, c =>
+            c
+                .scaleType("time")
+                .showTotal(true)
+                .enableMilestones(true)
+                .addMilestone({ label: "2026-01-02", value: 10, type: "alert" })
+                .addMilestone({ label: "2026-01-01", value: NaN, type: "threshold" })
+                .addMilestone({ label: "Total", value: 18, type: "target" })
+        );
+        const markers = el.querySelectorAll(".milestone-marker");
+        expect(markers).toHaveLength(1);
+        expect(markers[0].getAttribute("transform")).toContain(`translate(${el.querySelector(".time-total")!.getAttribute("x")},`);
+    });
+
     test("draws one marker per milestone at its bar and value", () => {
         const { el, chart } = render(PL, c =>
             c

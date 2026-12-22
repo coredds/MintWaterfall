@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [3.0.0] - 2026-12-21
+
+### Upgrading from 2.x
+
+- Add `pValue: null` to stored `VarianceAnalysis` results and TypeScript fixtures when the probability is unknown. Treat `significance: "insufficient data"` separately from `"not significant"`. A missing test result provides no evidence about significance.
+- Check that each bar label is unique and differs from the generated total label when totals are enabled. On a time axis, use distinct timestamps. Combine duplicate categories or give them distinct labels before rendering. Invalid updates clear the chart.
+- Supply finite segment values and validate dates before grouping. For a particular instant, include the time and UTC offset. A date such as `2026-01-01` now means January 1 in the local calendar.
+- Check `forecast.length` before reading projections. Use `rSquared` for goodness of fit. The trend's `confidence` gives the prediction level in percent, or zero when a forecast is unavailable.
+
+### Added
+
+- The experimental `createVirtualWaterfallRenderer` draws a scrollable horizontal waterfall with running totals, keyboard scrolling, resizing and a `scrollTo` method. The experimental entry point now exports the `VirtualWaterfallDatum`, `VirtualScrollConfig` and `VirtualWaterfallRenderer` types.
+- The demo can load a 10,000-row cash flow example on demand and shows how many rows the SVG contains as you scroll.
+
+### Changed
+
+- The package check exercises both entry points with ESM and CommonJS dynamic imports. It also runs synchronous `require()` where Node supports loading D3 that way.
+- Rollup compiles each entry point once for all output formats. The production build strips source comments from TypeScript modules and retains the license banner. The size check reports how much space remains in each gzip budget.
+- `analyzeVariance` reports an ANOVA `pValue` and uses the sample degrees of freedom for significance. Labels with no initial ASCII letters now form groups by full label.
+- `analyzeTrend` uses the mean observed x spacing and reports 95% prediction intervals. Its `confidence` field is the nominal level. Forecasts are empty with fewer than three observations or constant x.
+- Temporal helpers group local calendar dates in chronological order and reject invalid dates. Comparison waterfalls combine repeated categories and include categories missing from the current period.
+
+### Fixed
+
+- Each chart now owns its default tooltip, export, brush and zoom settings. Mutating one chart's defaults no longer affects another.
+- Variance contributions sum to 100% for nonconstant data. Data summaries handle large segment counts and validation rejects nonfinite values.
+- Data quality scores handle scalar numbers and records consistently, preserve original outlier indices and stay within their documented ranges.
+- Empty and invalid chart updates clear stale output. Duplicate labels, conflicting total labels and equivalent timestamps are rejected. Generated totals have their own position on time axes.
+- Keyboard order follows reordered bars. Responsive charts continue to resize after zooming, and brushes honor configured bounds and handle sizes.
+- Milestones disappear when their bar is absent and return when the bar reappears. Invalid milestone values no longer produce malformed SVG positions.
+- Destroying a chart detaches its handlers, disconnects observers and clears the previous export state.
+- PDF image failures reject the export promise. PNG and PDF rendering share a canvas conversion without intermediate object URLs.
+- PNG and PDF exports honor the configured scale and style settings. Per-export options take precedence, and failed downloads release the temporary link and object URL.
+- Experimental hierarchies count leaf values once. Treemaps respect padding and aspect ratio, partitions fit the requested dimensions, and switching partition types removes the previous shapes.
+- Redrawing hierarchies updates colors, distinguishes repeated labels and keeps nodes that return during a fade. Clusters fit the SVG viewport, and empty or zero-weight bubble layouts produce finite coordinates.
+- Standalone drag and hover controls preserve callbacks and bar styling across updates. Grid snapping respects live bounds, and hover zones stop at the midpoint between adjacent bands.
+- Force simulations honor zero strength and zero coordinates, reconnect links to replacement data and stop when disabled or cleared.
+- Experimental spatial indexes count points and include coincident points in searches. Virtual scrolling clamps overscroll, sampling respects empty budgets, and disabling the performance dashboard stops its timer.
+- Standalone brushes forward D3 events, preserve zero values, accept reversed ranges and summarize large selections without exceeding the argument limit.
+- Standalone zoom releases old listeners when moving between charts, restores the default wheel behavior, respects translation constraints at any scale and fits bounds within the configured zoom limits.
+
 ## [2.2.2] - 2026-12-21
 
 ### Fixed

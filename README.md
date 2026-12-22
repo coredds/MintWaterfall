@@ -18,6 +18,10 @@ npm install mintwaterfall d3
 # TypeScript users: npm install -D @types/d3
 ```
 
+Upgrading from 2.x? [Review the 3.0 migration notes](CHANGELOG.md#upgrading-from-2x) for the new `VarianceAnalysis.pValue` field, chart validation, local dates and prediction intervals.
+
+Use ESM imports on Node.js 18 and later. From CommonJS, use `await import("mintwaterfall")` inside an async function. Both entry points load D3 as an ES module, so synchronous `require()` needs [Node.js support for loading ESM](https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require). Node enables this by default from 20.19 on the 20.x line, 22.12 on the 22.x line and 23.0 onward.
+
 Script tag (UMD, exposes `window.MintWaterfall`):
 
 ```html
@@ -52,6 +56,7 @@ d3.select("#chart").datum(data).call(chart);
 ```
 
 Call `selection.call(chart)` again after changing data or settings — the chart updates in place with transitions.
+An empty or invalid update clears the affected chart. Render valid data again before exporting it.
 
 ## Data format
 
@@ -71,6 +76,8 @@ interface StackData {
 ```
 
 Bars receive computed fields that are passed to event handlers: `barTotal` (the change), `cumulativeTotal` (running total after the bar), `prevCumulativeTotal`, `isTotal`, `isSubtotal`, `isStart`.
+
+Use finite segment values and unique bar labels, including the generated `totalLabel` when `showTotal` is enabled. On a time scale, each input label must represent a distinct date or timestamp. The chart reserves a separate position for the generated total, so its label can be ordinary text.
 
 ## Chart API
 
@@ -111,7 +118,9 @@ Methods:
 
 - `chart.on(type, handler)` — events below; supports d3-dispatch namespaces (`"barClick.analytics"`).
 - `chart.export(format, options?)` — `"svg" | "png" | "json" | "csv"`; resolves to `{ blob, url, data, download() }`.
-- `chart.destroy()` — remove the tooltip element and detach zoom/brush listeners.
+- `chart.destroy()` releases the tooltip, chart listeners, resize observer, scheduled zoom work and export state. The SVG remains in place. Call the chart again to reuse it.
+
+With brushing enabled, `chart.brushOptions({ extent: [[75, 40], [375, 205]], handleSize: 12 })` sets the brush bounds and resize handle width in SVG units. By default the brush covers the plot area.
 
 ### Events
 
@@ -140,6 +149,16 @@ These are exported for use alongside (or without) the chart:
 
 TypeScript types for chart data and the chart API are exported too: `ChartData`, `StackData`, `ProcessedData`, `WaterfallChart`, `ChartEventType`, `ChartExportFormat`.
 
+### Period comparisons and dates
+
+`createComparisonWaterfall(current, previous, category, value)` sums duplicate categories in each period and subtracts the previous totals. Missing categories count as zero. Results follow the current period's category order, followed by categories found only in the previous period.
+
+`createTemporalWaterfall(rows, "date", "amount", "month")` groups rows in chronological order. The temporal helpers and time axis treat `YYYY-MM-DD` as a local calendar date. A `Date`, an epoch timestamp in milliseconds or a string with a UTC offset identifies an instant. Periods use the local calendar. Invalid dates throw in the data helpers and produce an error in the chart.
+
+### Statistical analysis
+
+`assessDataQuality` accepts raw values and records with a `value` field. Completeness, accuracy and validity are fractions from 0 to 1. Consistency ranges from 0 to 100. Empty inputs return zero scores. Numeric summaries, outliers, variance and trends exclude nonfinite observations, which count as invalid in quality checks.
+
 ```javascript
 import { createStatisticalSystem } from "mintwaterfall";
 
@@ -147,9 +166,17 @@ const stats = createStatisticalSystem();
 const summary = stats.calculateSummary([4200, 3800, 5100, 4700]);
 const trend = stats.analyzeTrend([
   { x: 1, y: 10 },
-  { x: 2, y: 20 },
+  { x: 2, y: 12 },
+  { x: 3, y: 11 },
+  { x: 4, y: 13 },
+  { x: 5, y: 15 },
 ]);
+const next = trend.forecast[0]; // x = 6, predicted value = 15.5
 ```
+
+`analyzeTrend` fits a line and projects three steps beyond the largest x value. A step is the observed x range divided by the number of observations minus one. Each forecast's `confidence` contains the lower and upper limits of a [95% prediction interval](https://online.stat.psu.edu/stat501/Lesson03) for a new observation. These intervals assume a linear trend with independent, normally distributed errors of constant variance. The top-level `confidence` is the nominal level (95). With fewer than three observations or no variation in x, `forecast` is empty and `confidence` is 0.
+
+`analyzeVariance` reports each observation's share of the total squared deviation. The shares sum to 100% when values vary and are zero for constant data. For [one-way ANOVA](https://www.itl.nist.gov/div898/handbook/prc/section4/prc433.htm), initial ASCII letters define groups (`A1` and `A2` belong to `A`). Labels without this prefix use the entire label. Interpret the test only when the groups are meaningful and observations are independent with approximately normal, equal-variance errors. The `significance` label is `significant` for `pValue < 0.05`, `moderate` from 0.05 to below 0.10, and `not significant` otherwise. Without two groups and a positive within-group variance estimate, `pValue` is `null` and the label is `insufficient data`.
 
 ### Experimental (`mintwaterfall/experimental`)
 
@@ -162,11 +189,53 @@ import { createHierarchicalLayout, createAdvancedInteractionSystem } from "mintw
 | Export                                                                                                                                      | Purpose                                                                                       |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `createHierarchicalLayout`, `createHierarchicalLayoutSystem`, `createWaterfallTreemap`, `createWaterfallSunburst`, `createWaterfallBubbles` | Treemap, sunburst, pack and other hierarchical layouts.                                       |
-| `createAdvancedInteractionSystem`, `createWaterfallDragBehavior`, `createWaterfallVoronoiConfig`, `createWaterfallForceConfig`              | Drag, Voronoi hover and force simulation.                                                     |
+| `createAdvancedInteractionSystem`, `createWaterfallDragBehavior`, `createWaterfallVoronoiConfig`, `createWaterfallForceConfig`              | Drag, rectangular hover zones and force simulation.                                           |
 | `createPerformanceManager`, `createAdvancedPerformanceSystem`, `createWaterfallSpatialIndex`, `createVirtualWaterfallRenderer`              | Spatial indexing and virtualised rendering.                                                   |
 | `createBrushSystem`, `createZoomSystem`                                                                                                     | Standalone brush/zoom building blocks. For a chart, use `enableBrush` / `enableZoom` instead. |
 
-Script tag: `dist/mintwaterfall-experimental.min.js` (global `MintWaterfallExperimental`). Upgrading from 1.x? See the [2.0.0 migration notes](CHANGELOG.md#200---2026-10-03).
+For a script tag, load `dist/mintwaterfall-experimental.min.js` after D3 and use the global `MintWaterfallExperimental`. Upgrading from 1.x? See the [2.0.0 migration notes](CHANGELOG.md#200---2026-10-03).
+
+#### Updating layouts and interactions
+
+For a cluster, call `createHierarchicalLayoutSystem().renderCluster` with an SVG to fit the nodes and labels inside its configured dimensions. Pass a positioned `<g>` to control the origin and spacing yourself. Reuse the container on subsequent draws to update the shapes and palette.
+
+The standalone interaction system works with D3 selections containing `.bar` elements. Bind each bar to a row with a `label` and numeric `value`. After updating your bars, pass the same row objects to `controls.updateData(rows)` so hover and drag can find the corresponding elements.
+
+```javascript
+const controls = createAdvancedInteractionSystem(svg, xScale, yScale);
+controls.updateData(rows);
+controls.setInteractionMode("combined"); // Drag and hover
+controls.updateDragConstraints({ minValue: -50, maxValue: 75, snapToGrid: true, gridSize: 5 });
+// Call controls.setInteractionMode("none") before removing the chart.
+```
+
+#### Virtual waterfalls
+
+Add `<div id="orders"></div>` to the page. The renderer creates a keyboard-scrollable viewport with horizontal bars. To explore 10,000 rows locally, run `npm run demo` from the repository and open the [virtual waterfall](http://localhost:8080/mintwaterfall-example.html#virtual).
+
+```javascript
+import { createVirtualWaterfallRenderer } from "mintwaterfall/experimental";
+
+const rows = Array.from({ length: 10_000 }, (_, i) => ({
+  label: `Order ${i + 1}`,
+  value: [30, -10, 20, -40][i % 4],
+}));
+const renderer = createVirtualWaterfallRenderer(document.getElementById("orders"), {
+  containerHeight: 320,
+  itemHeight: 32,
+  overscan: 2,
+  threshold: 100,
+});
+renderer.render(rows);
+renderer.scrollTo(5_000 * 32); // Jump to row 5,001 in pixels
+console.log(renderer.performanceMonitor.getMetrics().itemsRendered); // 14
+// Call renderer.destroy() when removing the chart.
+```
+
+- Supply `{ label, value, color? }` rows or regular `ChartData`. Each stack group becomes one bar using its sum and first color. A row with `start: true` resets the running balance. A `{ label, subtotal: true }` row shows that balance.
+- `render(rows, scrollTop = 0)` recalculates totals and the scale across the full series. Call it after editing the data. Scrolling reuses those calculations. Hover over a bar for its full label and running total.
+- Heights are positive pixel values. At or above `threshold`, the SVG holds the visible rows plus up to `overscan` rows on each side. Smaller datasets draw all rows. Both counts must be nonnegative integers. Adjust settings with `renderer.virtualScrollManager.updateConfig({ containerHeight: 480 })`.
+- For a custom view, use `createAdvancedPerformanceSystem().createVirtualScrollManager(config)`. Its `getVirtualizedData(rows, scrollTop)` returns the rows, their vertical offset, total height and metrics.
 
 ## Development
 

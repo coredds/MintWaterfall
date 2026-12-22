@@ -90,8 +90,8 @@ export function validateData(data: DataItem[]): boolean {
             throw new Error(`Item at index ${index} must have at least one stack`);
         }
         item.stacks.forEach((stack: StackItem, stackIndex: number) => {
-            if (typeof stack.value !== "number" || isNaN(stack.value)) {
-                throw new Error(`Stack ${stackIndex} in item ${index} must have a numeric 'value'`);
+            if (!Number.isFinite(stack?.value)) {
+                throw new Error(`Stack ${stackIndex} in item ${index} must have a finite numeric 'value'`);
             }
             if (typeof stack.color !== "string") {
                 throw new Error(`Stack ${stackIndex} in item ${index} must have a string 'color'`);
@@ -104,22 +104,26 @@ export function validateData(data: DataItem[]): boolean {
 
 export function getDataSummary(data: DataItem[]): DataSummary {
     validateData(data);
-    const allValues: number[] = [];
-    const allColors: string[] = [];
+    const colors = new Set<string>();
+    let min = Infinity;
+    let max = -Infinity;
+    let cumulativeTotal = 0;
     let totalStacks = 0;
     data.forEach(item => {
         item.stacks.forEach(stack => {
-            allValues.push(stack.value);
-            allColors.push(stack.color);
+            min = Math.min(min, stack.value);
+            max = Math.max(max, stack.value);
+            cumulativeTotal += stack.value;
+            colors.add(stack.color);
             totalStacks++;
         });
     });
     return {
         totalItems: data.length,
         totalStacks,
-        valueRange: { min: Math.min(...allValues), max: Math.max(...allValues) },
-        cumulativeTotal: allValues.reduce((sum, value) => sum + value, 0),
-        stackColors: [...new Set(allColors)],
+        valueRange: { min, max },
+        cumulativeTotal,
+        stackColors: [...colors],
         labels: data.map(item => item.label),
     };
 }

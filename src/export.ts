@@ -87,255 +87,107 @@ export type ExportFormat = "svg" | "png" | "pdf" | "json" | "csv";
 export function createExportSystem(): ExportSystem {
     let config: ExportConfig = {
         filename: "waterfall-chart",
-        quality: 1.0,
-        scale: 1,
+        quality: 0.95,
+        scale: 2,
         background: "#ffffff",
         padding: 20,
         includeStyles: true,
         includeData: true,
     };
 
-    // Export chart as SVG
+    function getSvg(chartContainer: ChartContainer): SVGSVGElement {
+        const svg = chartContainer.select("svg").node();
+        if (!svg) throw new Error("No SVG element found in chart container");
+        return svg as SVGSVGElement;
+    }
+
+    function serializeSvg(svg: SVGSVGElement, opts: ExportConfig): string {
+        const clone = svg.cloneNode(true) as SVGSVGElement;
+        if (opts.includeStyles) addInlineStyles(clone);
+        if (opts.background && opts.background !== "transparent") addBackground(clone, opts.background);
+        return new XMLSerializer().serializeToString(clone);
+    }
+
     function exportSVG(chartContainer: ChartContainer, options: ExportOptions = {}): ExportResult {
-        const opts: ExportConfig = { ...config, ...options };
+        const opts = { ...config, ...options };
+        const data = serializeSvg(getSvg(chartContainer), opts);
+        const blob = new Blob([data], { type: "image/svg+xml;charset=utf-8" });
+        return {
+            blob,
+            url: URL.createObjectURL(blob),
+            data,
+            download: () => downloadBlob(blob, `${opts.filename}.svg`),
+        };
+    }
 
-        try {
-            const svg = chartContainer.select("svg");
-            if (svg.empty()) {
-                throw new Error("No SVG element found in chart container");
-            }
-
-            const svgNode = svg.node() as SVGSVGElement;
-            const serializer = new XMLSerializer();
-
-            // Clone SVG to avoid modifying original
-            const clonedSvg = svgNode.cloneNode(true) as SVGSVGElement;
-
-            // Add styles if requested
-            if (opts.includeStyles) {
-                addInlineStyles(clonedSvg);
-            }
-
-            // Add background if specified
-            if (opts.background && opts.background !== "transparent") {
-                addBackground(clonedSvg, opts.background);
-            }
-
-            // Serialize to string
-            const svgString = serializer.serializeToString(clonedSvg);
-
-            // Create downloadable blob
-            const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
-
-            return {
-                blob,
-                url: URL.createObjectURL(blob),
-                data: svgString,
-                download: () => downloadBlob(blob, `${opts.filename}.svg`),
-            };
-        } catch (error) {
-            console.error("SVG export failed:", error);
-            throw error;
+    // PNG and PDF share the same canvas. Only the final downloadable file needs an object URL.
+    async function renderCanvas(chartContainer: ChartContainer, opts: ExportConfig) {
+        const svg = getSvg(chartContainer);
+        const viewBox = svg.viewBox?.baseVal;
+        const width = viewBox?.width || parseFloat(svg.getAttribute("width") || "") || svg.getBBox().width;
+        const height = viewBox?.height || parseFloat(svg.getAttribute("height") || "") || svg.getBBox().height;
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round((width + opts.padding * 2) * opts.scale);
+        canvas.height = Math.round((height + opts.padding * 2) * opts.scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Failed to get canvas context");
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        if (opts.background && opts.background !== "transparent") {
+            ctx.fillStyle = opts.background;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
+
+        const data = serializeSvg(svg, { ...opts, background: "transparent" });
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error("Failed to load SVG image for PNG conversion"));
+            img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(data)}`;
+        });
+        const padding = opts.padding * opts.scale;
+        ctx.drawImage(img, padding, padding, width * opts.scale, height * opts.scale);
+        return { canvas, data };
     }
 
-    // Export chart as PNG with enhanced features
-    function exportPNG(chartContainer: ChartContainer, options: PNGExportOptions = {}): Promise<ExportResult> {
-        const opts: ExportConfig & PNGExportOptions = {
-            ...config,
-            scale: 2, // Default to 2x for high-DPI
-            quality: 0.95,
-            ...options,
-        };
-
-        return new Promise((resolve, reject) => {
-            try {
-                const svg = chartContainer.select("svg");
-                if (svg.empty()) {
-                    reject(new Error("No SVG element found in chart container"));
-                    return;
-                }
-
-                const svgNode = svg.node() as SVGSVGElement;
-                const viewBox = svgNode.viewBox && svgNode.viewBox.baseVal;
-                const svgWidth = (viewBox && viewBox.width) || parseFloat(svgNode.getAttribute("width") || "") || svgNode.getBBox().width;
-                const svgHeight =
-                    (viewBox && viewBox.height) || parseFloat(svgNode.getAttribute("height") || "") || svgNode.getBBox().height;
-                const width = Math.round((svgWidth + opts.padding * 2) * opts.scale);
-                const height = Math.round((svgHeight + opts.padding * 2) * opts.scale);
-
-                // Create high-DPI canvas
-                const canvas = document.createElement("canvas");
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext("2d");
-
-                if (!ctx) {
-                    reject(new Error("Failed to get canvas context"));
-                    return;
-                }
-
-                // Enable high-quality rendering
-                ctx.imageSmoothingEnabled = true;
-                ctx.imageSmoothingQuality = "high";
-
-                // Set background
-                if (opts.background && opts.background !== "transparent") {
-                    ctx.fillStyle = opts.background;
-                    ctx.fillRect(0, 0, width, height);
-                }
-
-                // Convert SVG to image with enhanced error handling
-                const svgExport = exportSVG(chartContainer, {
-                    ...opts,
-                    includeStyles: true,
-                    background: "transparent", // Let canvas handle background
-                });
-
-                const img = new Image();
-                img.onload = () => {
-                    try {
-                        // Draw image with proper scaling and positioning
-                        ctx.drawImage(
-                            img,
-                            opts.padding * opts.scale,
-                            opts.padding * opts.scale,
-                            svgWidth * opts.scale,
-                            svgHeight * opts.scale
-                        );
-
-                        // Convert to blob
-                        canvas.toBlob(
-                            blob => {
-                                if (!blob) {
-                                    reject(new Error("Failed to create PNG blob"));
-                                    return;
-                                }
-
-                                // Clean up
-                                URL.revokeObjectURL(svgExport.url);
-
-                                resolve({
-                                    blob,
-                                    url: URL.createObjectURL(blob),
-                                    data: svgExport.data,
-                                    download: () => downloadBlob(blob, `${opts.filename}.png`),
-                                });
-                            },
-                            "image/png",
-                            opts.quality
-                        );
-                    } catch (drawError) {
-                        reject(new Error(`PNG rendering failed: ${drawError}`));
-                    }
-                };
-
-                img.onerror = () => {
-                    reject(new Error("Failed to load SVG image for PNG conversion"));
-                };
-
-                // Load SVG as data URL
-                // encodeURIComponent keeps non-Latin-1 characters (e.g. "−", "€") intact
-                img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgExport.data as string)}`;
-            } catch (error) {
-                reject(new Error(`PNG export failed: ${error}`));
-            }
+    async function exportPNG(chartContainer: ChartContainer, options: PNGExportOptions = {}): Promise<ExportResult> {
+        const opts = { ...config, ...options };
+        const { canvas, data } = await renderCanvas(chartContainer, opts);
+        const blob = await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob(result => (result ? resolve(result) : reject(new Error("Failed to create PNG blob"))), "image/png", opts.quality);
         });
+        return {
+            blob,
+            url: URL.createObjectURL(blob),
+            data,
+            download: () => downloadBlob(blob, `${opts.filename}.png`),
+        };
     }
 
-    // Export chart as PDF (requires jsPDF, passed as an option or loaded globally)
-    function exportPDF(chartContainer: ChartContainer, options: PDFExportOptions = {}): Promise<ExportResult> {
-        const opts: ExportConfig & PDFExportOptions = {
-            ...config,
-            orientation: "landscape",
-            pageFormat: "a4",
-            ...options,
+    async function exportPDF(chartContainer: ChartContainer, options: PDFExportOptions = {}): Promise<ExportResult> {
+        const opts = { ...config, orientation: "landscape", pageFormat: "a4", ...options };
+        const JsPDF = resolveJsPDF(opts.jsPDF);
+        if (!JsPDF) {
+            throw new Error(
+                'PDF export requires jsPDF: pass it as the `jsPDF` option (import { jsPDF } from "jspdf") or load jsPDF\'s UMD build.'
+            );
+        }
+        const { canvas } = await renderCanvas(chartContainer, opts);
+        const pdf = new JsPDF({ orientation: opts.orientation, unit: "mm", format: opts.pageFormat });
+        const pageWidth = pdf.internal.pageSize.getWidth();
+        const pageHeight = pdf.internal.pageSize.getHeight();
+        // Fit the chart within 10 mm margins, preserving its aspect ratio.
+        const scale = Math.min((pageWidth - 20) / canvas.width, (pageHeight - 20) / canvas.height);
+        const width = canvas.width * scale;
+        const height = canvas.height * scale;
+        pdf.addImage(canvas.toDataURL("image/png"), "PNG", (pageWidth - width) / 2, (pageHeight - height) / 2, width, height);
+        const blob = pdf.output("blob");
+        return {
+            blob,
+            url: URL.createObjectURL(blob),
+            data: blob,
+            download: () => downloadBlob(blob, `${opts.filename}.pdf`),
         };
-
-        return new Promise((resolve, reject) => {
-            const JsPDF = resolveJsPDF(opts.jsPDF);
-            if (!JsPDF) {
-                reject(
-                    new Error(
-                        'PDF export requires jsPDF: pass it as the `jsPDF` option (import { jsPDF } from "jspdf") or load jsPDF\'s UMD build.'
-                    )
-                );
-                return;
-            }
-
-            try {
-                // Get PNG data first
-                exportPNG(chartContainer, {
-                    ...opts,
-                    scale: 2,
-                    quality: 0.95,
-                })
-                    .then(pngResult => {
-                        const pdf = new JsPDF({
-                            orientation: opts.orientation,
-                            unit: "mm",
-                            format: opts.pageFormat,
-                        });
-
-                        // Calculate dimensions
-                        const pdfWidth = pdf.internal.pageSize.getWidth();
-                        const pdfHeight = pdf.internal.pageSize.getHeight();
-
-                        // Add image to PDF
-                        const reader = new FileReader();
-                        reader.onload = () => {
-                            try {
-                                const imgData = reader.result as string;
-
-                                // Calculate aspect ratio and size
-                                const img = new Image();
-                                img.onload = () => {
-                                    const aspectRatio = img.width / img.height;
-                                    let width = pdfWidth - 20; // 10mm margin on each side
-                                    let height = width / aspectRatio;
-
-                                    // Adjust if height is too large
-                                    if (height > pdfHeight - 20) {
-                                        height = pdfHeight - 20;
-                                        width = height * aspectRatio;
-                                    }
-
-                                    const x = (pdfWidth - width) / 2;
-                                    const y = (pdfHeight - height) / 2;
-
-                                    pdf.addImage(imgData, "PNG", x, y, width, height);
-
-                                    // Generate PDF blob
-                                    const pdfBlob = pdf.output("blob");
-
-                                    // Clean up
-                                    URL.revokeObjectURL(pngResult.url);
-
-                                    resolve({
-                                        blob: pdfBlob,
-                                        url: URL.createObjectURL(pdfBlob),
-                                        data: pdfBlob,
-                                        download: () => downloadBlob(pdfBlob, `${opts.filename}.pdf`),
-                                    });
-                                };
-
-                                img.src = imgData;
-                            } catch (pdfError) {
-                                reject(new Error(`PDF generation failed: ${pdfError}`));
-                            }
-                        };
-
-                        reader.onerror = () => {
-                            reject(new Error("Failed to read PNG data for PDF conversion"));
-                        };
-
-                        reader.readAsDataURL(pngResult.blob);
-                    })
-                    .catch(reject);
-            } catch (error) {
-                reject(new Error(`PDF export failed: ${error}`));
-            }
-        });
     }
 
     // Export data in various formats
@@ -481,14 +333,17 @@ export function createExportSystem(): ExportSystem {
 
     // Helper function to download blob
     function downloadBlob(blob: Blob, filename: string): void {
-        const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
-        link.href = url;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
+        const url = URL.createObjectURL(blob);
+        try {
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+        } finally {
+            link.remove();
+            URL.revokeObjectURL(url);
+        }
     }
 
     // Configure export system

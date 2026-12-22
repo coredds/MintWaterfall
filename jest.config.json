@@ -6,16 +6,17 @@
   "collectCoverageFrom": ["src/**/*.ts", "!src/**/*.d.ts"],
   "coverageThreshold": {
     "global": {
-      "statements": 63,
-      "branches": 56,
-      "functions": 62,
-      "lines": 63
+      "statements": 85,
+      "branches": 75,
+      "functions": 89,
+      "lines": 86
     }
   },
   "projects": [
     {
       "displayName": "unit",
       "testEnvironment": "jsdom",
+      "roots": ["<rootDir>/src", "<rootDir>/tests"],
       "setupFilesAfterEnv": ["<rootDir>/tests/setup.js"],
       "testMatch": ["<rootDir>/tests/*.test.{js,ts}"],
       "moduleFileExtensions": ["ts", "js", "json"],

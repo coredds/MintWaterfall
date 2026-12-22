@@ -32,6 +32,7 @@ export default {
       compilerOptions: {
         declaration: false,
         declarationMap: false,
+        sourceMap: false,
       },
     }),
   ],

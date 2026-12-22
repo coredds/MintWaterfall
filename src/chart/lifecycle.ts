@@ -1,6 +1,26 @@
 // MintWaterfall Chart Lifecycle — data preparation
 import { ChartConfig, ProcessedData, ChartData } from "./config.js";
 
+export function isValidChartData(data: unknown): data is ChartData[] {
+    return (
+        Array.isArray(data) &&
+        data.every(
+            item =>
+                item &&
+                typeof item.label === "string" &&
+                (item.subtotal === true ||
+                    (Array.isArray(item.stacks) &&
+                        item.stacks.every(
+                            (stack: { value?: unknown; color?: unknown } | null) =>
+                                stack &&
+                                typeof stack.value === "number" &&
+                                Number.isFinite(stack.value) &&
+                                (stack.color === undefined || typeof stack.color === "string")
+                        )))
+        )
+    );
+}
+
 /**
  * Compute running totals for each bar.
  *

@@ -2,6 +2,7 @@
 // Implements virtualization, incremental updates, and memory optimization with full type safety
 
 import * as d3 from "d3";
+import { createVirtualPlot, type VirtualWaterfallDatum } from "./virtual-waterfall.js";
 
 // Type definitions for performance system
 export interface PerformanceMetrics {
@@ -77,7 +78,7 @@ export interface PerformanceProfiler {
 export interface PerformanceManager {
     enableVirtualization(options?: Partial<VirtualizationConfig>): PerformanceManager;
     disableVirtualization(): PerformanceManager;
-    optimizeRendering(container: d3.Selection<d3.BaseType, any, any, any>, data: any[]): PerformanceManager;
+    optimizeRendering<E extends d3.BaseType>(container: d3.Selection<E, any, any, any>, data: any[]): PerformanceManager;
     profileOperation(name: string, operation: () => any): any;
     getMetrics(): PerformanceMetrics;
     resetMetrics(): PerformanceManager;
@@ -147,6 +148,7 @@ export function createPerformanceManager(): PerformanceManager {
     // Performance profiling
     const profilers = new Map<string, PerformanceProfiler>();
     let dashboardElement: HTMLElement | null = null;
+    let dashboardTimer: ReturnType<typeof setInterval> | undefined;
 
     // Frame rate tracking
     let frameCount = 0;
@@ -168,8 +170,7 @@ export function createPerformanceManager(): PerformanceManager {
 
     function calculateVisibleRange(scrollTop: number, containerHeight: number, itemHeight: number): [number, number] {
         const start = Math.floor(scrollTop / itemHeight);
-        const visibleCount = Math.ceil(containerHeight / itemHeight);
-        const end = start + visibleCount;
+        const end = Math.ceil((scrollTop + containerHeight) / itemHeight);
 
         // Add buffer for smooth scrolling
         const bufferStart = Math.max(0, start - virtualizationConfig.bufferSize);
@@ -178,14 +179,16 @@ export function createPerformanceManager(): PerformanceManager {
         return [bufferStart, bufferEnd];
     }
 
-    function optimizeRendering(container: d3.Selection<d3.BaseType, any, any, any>, data: any[]): PerformanceManager {
+    function optimizeRendering<E extends d3.BaseType>(container: d3.Selection<E, any, any, any>, data: any[]): PerformanceManager {
         const startTime = performance.now();
 
         performanceMetrics.totalElements = data.length;
 
         if (virtualizationConfig.enabled && data.length > virtualizationConfig.renderThreshold) {
+            container.selectAll(":scope > .chart-element").remove();
             renderVirtualized(container, data);
         } else {
+            container.selectAll(":scope > .virtual-item").remove();
             renderDirect(container, data);
         }
 
@@ -197,7 +200,7 @@ export function createPerformanceManager(): PerformanceManager {
         return performanceManager;
     }
 
-    function renderVirtualized(container: d3.Selection<d3.BaseType, any, any, any>, data: any[]): void {
+    function renderVirtualized<E extends d3.BaseType>(container: d3.Selection<E, any, any, any>, data: any[]): void {
         // Implement virtualization logic
         const containerNode = container.node() as Element;
         if (!containerNode) return;
@@ -228,7 +231,7 @@ export function createPerformanceManager(): PerformanceManager {
         merged.attr("transform", (d: any, i: number) => `translate(0, ${(i + visibleStart) * itemHeight})`);
     }
 
-    function renderDirect(container: d3.Selection<d3.BaseType, any, any, any>, data: any[]): void {
+    function renderDirect<E extends d3.BaseType>(container: d3.Selection<E, any, any, any>, data: any[]): void {
         // Standard rendering for smaller datasets
         performanceMetrics.visibleElements = data.length;
 
@@ -449,17 +452,17 @@ export function createPerformanceManager(): PerformanceManager {
             targetContainer.appendChild(dashboardElement);
         }
 
-        // Update dashboard periodically
-        setInterval(updateDashboard, 500);
+        updateDashboard();
+        dashboardTimer ??= setInterval(updateDashboard, 500);
 
         return performanceManager;
     }
 
     function disableDashboard(): PerformanceManager {
-        if (dashboardElement && dashboardElement.parentNode) {
-            dashboardElement.parentNode.removeChild(dashboardElement);
-            dashboardElement = null;
-        }
+        clearInterval(dashboardTimer);
+        dashboardTimer = undefined;
+        dashboardElement?.remove();
+        dashboardElement = null;
         return performanceManager;
     }
 
@@ -634,7 +637,7 @@ export interface PerformanceMonitor {
 // ============================================================================
 
 function createSpatialIndexImpl(): SpatialIndex {
-    let quadTree = d3
+    const quadTree = d3
         .quadtree<QuadTreeNode>()
         .x(d => d.x)
         .y(d => d.y);
@@ -643,18 +646,17 @@ function createSpatialIndexImpl(): SpatialIndex {
         const results: QuadTreeNode[] = [];
 
         quadTree.visit((node, x1, y1, x2, y2) => {
+            if (x1 > x + radius || y1 > y + radius || x2 < x - radius || y2 < y - radius) return true;
             if (!node.length) {
-                // Leaf node
-                const leaf = node as any;
-                if (leaf.data) {
-                    const distance = Math.sqrt(Math.pow(leaf.data.x - x, 2) + Math.pow(leaf.data.y - y, 2));
-                    if (distance <= radius) {
-                        results.push(leaf.data);
-                    }
+                // Coincident points share a leaf and are linked through next.
+                let leaf: d3.QuadtreeLeaf<QuadTreeNode> | undefined = node;
+                while (leaf) {
+                    const point = leaf.data;
+                    if (Math.hypot(point.x - x, point.y - y) <= radius) results.push(point);
+                    leaf = leaf.next;
                 }
             }
-            // Continue search if bounds intersect with search radius
-            return x1 > x + radius || y1 > y + radius || x2 < x - radius || y2 < y - radius;
+            return false;
         });
 
         return results;
@@ -673,19 +675,11 @@ function createSpatialIndexImpl(): SpatialIndex {
     }
 
     function clear(): void {
-        quadTree = d3
-            .quadtree<QuadTreeNode>()
-            .x(d => d.x)
-            .y(d => d.y);
+        quadTree.removeAll(quadTree.data());
     }
 
     function size(): number {
-        let count = 0;
-        quadTree.visit(() => {
-            count++;
-            return false;
-        });
-        return count;
+        return quadTree.size();
     }
 
     return {
@@ -703,13 +697,25 @@ function createSpatialIndexImpl(): SpatialIndex {
 // VIRTUAL SCROLLING IMPLEMENTATION
 // ============================================================================
 
-function createVirtualScrollManagerImpl(config: VirtualScrollConfig): VirtualScrollManager {
-    let currentConfig = { ...config };
-    let lastRenderTime = 0;
-    let frameCount = 0;
-    let frameRate = 60;
+function checkedConfig(config: VirtualScrollConfig): VirtualScrollConfig {
+    for (const key of ["containerHeight", "itemHeight"] as const) {
+        if (!Number.isFinite(config[key]) || config[key] <= 0) throw new RangeError(`${key} must be positive and finite`);
+    }
+    for (const key of ["threshold", "overscan"] as const) {
+        if (!Number.isSafeInteger(config[key]) || config[key] < 0) throw new RangeError(`${key} must be a nonnegative integer`);
+    }
+    return config;
+}
+
+function createVirtualScrollManagerImpl(
+    config: VirtualScrollConfig,
+    onUpdate?: (settings: VirtualScrollConfig) => void
+): VirtualScrollManager {
+    let currentConfig = checkedConfig({ ...config });
+    const monitor = createPerformanceMonitorImpl();
 
     function getVisibleRange(scrollTop: number): { start: number; end: number } {
+        scrollTop = Math.max(0, scrollTop || 0);
         const visibleStart = Math.floor(scrollTop / currentConfig.itemHeight);
         const visibleEnd = Math.ceil((scrollTop + currentConfig.containerHeight) / currentConfig.itemHeight);
 
@@ -729,68 +735,38 @@ function createVirtualScrollManagerImpl(config: VirtualScrollConfig): VirtualScr
         totalHeight: number;
         metrics: AdvancedPerformanceMetrics;
     } {
-        const startTime = performance.now();
-
-        // Check if virtualization should be active
-        const virtualizationActive = data.length >= currentConfig.threshold;
-
-        if (!virtualizationActive) {
-            const endTime = performance.now();
-            return {
-                visibleData: data,
-                offsetY: 0,
-                totalHeight: data.length * currentConfig.itemHeight,
-                metrics: {
-                    renderTime: endTime - startTime,
-                    dataProcessingTime: endTime - startTime,
-                    memoryUsage: getMemoryUsage(),
-                    frameRate,
-                    itemsRendered: data.length,
-                    totalItems: data.length,
-                    virtualizationActive: false,
-                },
-            };
-        }
-
-        const { start, end } = getVisibleRange(scrollTop);
-        const visibleData = data.slice(start, Math.min(end, data.length));
-        const offsetY = start * currentConfig.itemHeight;
-        const totalHeight = data.length * currentConfig.itemHeight;
-
-        const endTime = performance.now();
-
-        // Update frame rate calculation
-        frameCount++;
-        if (frameCount % 60 === 0) {
-            const now = performance.now();
-            if (lastRenderTime > 0) {
-                frameRate = 60000 / (now - lastRenderTime);
-            }
-            lastRenderTime = now;
-        }
-
+        const started = performance.now();
+        const { itemHeight, containerHeight, threshold } = currentConfig;
+        const totalHeight = data.length * itemHeight;
+        const virtualizationActive = data.length >= threshold;
+        const { start, end } = virtualizationActive
+            ? getVisibleRange(Math.min(scrollTop, totalHeight - containerHeight))
+            : { start: 0, end: data.length };
+        const visibleData = virtualizationActive ? data.slice(start, end) : data;
+        const elapsed = performance.now() - started;
+        monitor.trackFrameRate();
         return {
             visibleData,
-            offsetY,
+            offsetY: start * itemHeight,
             totalHeight,
             metrics: {
-                renderTime: endTime - startTime,
-                dataProcessingTime: endTime - startTime,
-                memoryUsage: getMemoryUsage(),
-                frameRate,
+                ...monitor.getMetrics(),
+                renderTime: elapsed,
+                dataProcessingTime: elapsed,
                 itemsRendered: visibleData.length,
                 totalItems: data.length,
-                virtualizationActive: true,
+                virtualizationActive,
             },
         };
     }
 
     function updateConfig(newConfig: Partial<VirtualScrollConfig>): void {
-        currentConfig = { ...currentConfig, ...newConfig };
+        currentConfig = checkedConfig({ ...currentConfig, ...newConfig });
+        onUpdate?.(currentConfig);
     }
 
     function destroy(): void {
-        // Cleanup if needed
+        onUpdate = undefined;
     }
 
     return {
@@ -880,11 +856,12 @@ function createCanvasRendererImpl(container: HTMLElement): CanvasRenderer {
 // PERFORMANCE MONITORING IMPLEMENTATION
 // ============================================================================
 
-function createPerformanceMonitorImpl(): PerformanceMonitor {
+function createPerformanceMonitorImpl(currentWindow?: () => AdvancedPerformanceMetrics | undefined): PerformanceMonitor {
     const timings: Map<string, number> = new Map();
     const completed: Map<string, number[]> = new Map();
     let frameCount = 0;
-    let frameStartTime = performance.now();
+    let frameStartTime = 0;
+    let frameRate = 0;
 
     function startTiming(label: string): void {
         timings.set(label, performance.now());
@@ -892,7 +869,7 @@ function createPerformanceMonitorImpl(): PerformanceMonitor {
 
     function endTiming(label: string): number {
         const startTime = timings.get(label);
-        if (!startTime) {
+        if (startTime === undefined) {
             console.warn(`No start time found for timing label: ${label}`);
             return 0;
         }
@@ -918,23 +895,26 @@ function createPerformanceMonitorImpl(): PerformanceMonitor {
     function getMetrics(): AdvancedPerformanceMetrics {
         const renderTimes = completed.get("render") || [];
         const processingTimes = completed.get("dataProcessing") || [];
+        const window = currentWindow?.();
 
         return {
             renderTime: renderTimes.length > 0 ? d3.mean(renderTimes) || 0 : 0,
             dataProcessingTime: processingTimes.length > 0 ? d3.mean(processingTimes) || 0 : 0,
             memoryUsage: getMemoryUsage(),
-            frameRate: frameCount > 0 ? 1000 / ((performance.now() - frameStartTime) / frameCount) : 0,
-            itemsRendered: 0, // To be set by caller
-            totalItems: 0, // To be set by caller
-            virtualizationActive: false, // To be set by caller
+            frameRate,
+            itemsRendered: window?.itemsRendered ?? 0,
+            totalItems: window?.totalItems ?? 0,
+            virtualizationActive: window?.virtualizationActive ?? false,
         };
     }
 
     function trackFrameRate(): void {
+        const now = performance.now();
+        if (frameCount === 0) frameStartTime = now;
+        const elapsed = now - frameStartTime;
+        // The first frame establishes the start. Each subsequent frame completes one interval.
+        if (elapsed > 0) frameRate = (1000 * frameCount) / elapsed;
         frameCount++;
-        if (frameCount === 1) {
-            frameStartTime = performance.now();
-        }
     }
 
     function generateReport(): string {
@@ -977,6 +957,7 @@ function getMemoryUsage(): number {
 // ============================================================================
 
 function optimizeDataForRenderingImpl<T>(data: T[], maxItems: number = 1000): T[] {
+    if (!(maxItems >= 1)) return [];
     if (data.length <= maxItems) {
         return data;
     }
@@ -993,48 +974,22 @@ function optimizeDataForRenderingImpl<T>(data: T[], maxItems: number = 1000): T[
 }
 
 function createDataSamplerImpl<T>(strategy: "uniform" | "random" | "importance"): (data: T[], count: number) => T[] {
-    switch (strategy) {
-        case "uniform":
-            return (data: T[], count: number): T[] => {
-                if (count >= data.length) return data;
-                const step = data.length / count;
-                const result: T[] = [];
-                for (let i = 0; i < count; i++) {
-                    const index = Math.floor(i * step);
-                    result.push(data[index]);
-                }
-                return result;
-            };
-
-        case "random":
-            return (data: T[], count: number): T[] => {
-                if (count >= data.length) return data;
-                const shuffled = [...data].sort(() => 0.5 - Math.random());
-                return shuffled.slice(0, count);
-            };
-
-        case "importance":
-            return (data: T[], count: number): T[] => {
-                if (count >= data.length) return data;
-                // For importance sampling, we'd need a way to assess importance
-                // For now, take first and last items plus uniform sampling in between
-                const result: T[] = [data[0]]; // Always include first
-
-                if (count > 2) {
-                    const middle = createDataSamplerImpl<T>("uniform")(data.slice(1, -1), count - 2);
-                    result.push(...middle);
-                }
-
-                if (count > 1) {
-                    result.push(data[data.length - 1]); // Always include last
-                }
-
-                return result;
-            };
-
-        default:
-            throw new Error(`Unknown sampling strategy: ${strategy}`);
+    if (strategy !== "uniform" && strategy !== "random" && strategy !== "importance") {
+        throw new Error(`Unknown sampling strategy: ${strategy}`);
     }
+    return (data, count) => {
+        count = Math.floor(count);
+        if (!(count > 0)) return [];
+        if (count >= data.length) return data;
+        if (strategy === "random") return d3.shuffle(data.slice()).slice(0, count);
+        if (strategy === "importance" && count >= 2) {
+            // Retain both end points and sample evenly between them.
+            const middle = createDataSamplerImpl<T>("uniform")(data.slice(1, -1), count - 2);
+            return [data[0], ...middle, data[data.length - 1]];
+        }
+        const step = data.length / count;
+        return Array.from({ length: count }, (_, i) => data[Math.floor(i * step)]);
+    };
 }
 
 // ============================================================================
@@ -1078,39 +1033,67 @@ export function createWaterfallSpatialIndex(data: Array<{ label: string; value: 
     return spatialIndex;
 }
 
-/**
- * Create high-performance virtual waterfall renderer
- * Handles thousands of data points with smooth scrolling
- */
-export function createVirtualWaterfallRenderer(
-    container: HTMLElement,
-    config: VirtualScrollConfig
-): {
+export interface VirtualWaterfallRenderer {
     virtualScrollManager: VirtualScrollManager;
     performanceMonitor: PerformanceMonitor;
-    render: (data: any[], scrollTop: number) => void;
-} {
-    const system = createAdvancedPerformanceSystem();
-    const virtualScrollManager = system.createVirtualScrollManager(config);
-    const performanceMonitor = system.createPerformanceMonitor();
+    /** Recompute running totals after changing the data. */
+    render(data: readonly VirtualWaterfallDatum[], scrollTop?: number): void;
+    /** Move through the prepared data without recomputing the full series. */
+    scrollTo(scrollTop: number): void;
+    destroy(): void;
+}
 
-    function render(data: any[], scrollTop: number): void {
+/** Draw a vertically scrollable waterfall with horizontal bars. */
+export function createVirtualWaterfallRenderer(container: HTMLElement, config: VirtualScrollConfig): VirtualWaterfallRenderer {
+    let settings = { ...config };
+    let metrics: AdvancedPerformanceMetrics | undefined;
+    let destroyed = false;
+    const performanceMonitor = createPerformanceMonitorImpl(() => metrics);
+    const virtualScrollManager = createVirtualScrollManagerImpl(config, next => {
+        settings = next;
+        layout(plot.viewport.scrollTop);
+    });
+    const plot = createVirtualPlot(container, draw);
+    let rows: ReturnType<typeof plot.prepare> = [];
+
+    function draw(): void {
+        if (destroyed) return;
         performanceMonitor.startTiming("render");
-
-        virtualScrollManager.getVirtualizedData(data, scrollTop);
-
-        // Here you would render only the visible data
-        // This is a simplified version - in practice, you'd integrate with D3.js rendering
-
+        const visible = virtualScrollManager.getVirtualizedData(rows, plot.viewport.scrollTop);
+        plot.draw(visible.visibleData, visible.offsetY, settings.itemHeight, rows.length);
+        metrics = visible.metrics;
         performanceMonitor.endTiming("render");
         performanceMonitor.trackFrameRate();
     }
 
-    return {
-        virtualScrollManager,
-        performanceMonitor,
-        render,
-    };
+    function scrollTo(top: number): void {
+        const limit = rows.length * settings.itemHeight - settings.containerHeight;
+        plot.viewport.scrollTop = Math.max(0, Math.min(top || 0, limit));
+        draw();
+    }
+
+    function layout(top: number): void {
+        plot.size(settings.containerHeight, rows.length * settings.itemHeight);
+        scrollTo(top);
+    }
+
+    function render(data: readonly VirtualWaterfallDatum[], scrollTop = 0): void {
+        if (destroyed) throw new Error("Virtual waterfall has been destroyed");
+        performanceMonitor.startTiming("dataProcessing");
+        rows = plot.prepare(data);
+        performanceMonitor.endTiming("dataProcessing");
+        layout(scrollTop);
+    }
+
+    function destroy(): void {
+        destroyed = true;
+        rows = [];
+        metrics = undefined;
+        virtualScrollManager.destroy();
+        plot.destroy();
+    }
+
+    return { virtualScrollManager, performanceMonitor, render, scrollTo, destroy };
 }
 
 // Default export for convenience

@@ -376,45 +376,42 @@ export function createBrushSystem(): BrushSystem {
     return brushSystem;
 }
 
-// Factory function that returns the expected test API
+// Standalone D3 brushes exposed by mintwaterfall/experimental.
 export function createBrushSystemFactory() {
-    function createBrush(options: { type?: "x" | "y" | "xy" } = {}): any {
-        const { type = "xy" } = options;
+    function createBrush({ type = "xy" }: { type?: "x" | "y" | "xy" } = {}): d3.BrushBehavior<any> {
+        const brush = type === "x" ? d3.brushX() : type === "y" ? d3.brushY() : d3.brush();
+        return brush
+            .on("start.mintwaterfall", function (event, datum) {
+                handlers.start?.call(this, event, datum);
+            })
+            .on("brush.mintwaterfall", function (event, datum) {
+                handlers.move?.call(this, event, datum);
+            })
+            .on("end.mintwaterfall", function (event, datum) {
+                handlers.end?.call(this, event, datum);
+            });
+    }
 
-        switch (type) {
-            case "x":
-                return d3.brushX();
-            case "y":
-                return d3.brushY();
-            case "xy":
-            default:
-                return d3.brush();
-        }
+    function inRange([a, b]: [number, number], scale: any) {
+        const start = Math.min(a, b);
+        const end = Math.max(a, b);
+        return (d: any) => {
+            const position = scale(d.x ?? d.label ?? d.value);
+            return position >= start && position <= end;
+        };
     }
 
     function filterDataByBrush(data: any[], selection: [number, number], scale: any): any[] {
-        if (!selection || !scale) return data;
-
-        const [start, end] = selection;
-        return data.filter(d => {
-            const value = scale(d.x || d.label || d.value);
-            return value >= start && value <= end;
-        });
+        return selection && scale ? data.filter(inRange(selection, scale)) : data;
     }
 
     function getSelectedIndices(data: any[], selection: [number, number], scale: any): number[] {
         if (!selection || !scale) return [];
-
-        const [start, end] = selection;
+        const selected = inRange(selection, scale);
         const indices: number[] = [];
-
         data.forEach((d, i) => {
-            const value = scale(d.x || d.label || d.value);
-            if (value >= start && value <= end) {
-                indices.push(i);
-            }
+            if (selected(d)) indices.push(i);
         });
-
         return indices;
     }
 
@@ -430,10 +427,15 @@ export function createBrushSystemFactory() {
                 };
             }
 
-            const values = selectedData.map(d => d.cumulativeTotal || d.value || d.y || 0);
-            const sum = values.reduce((a, b) => a + b, 0);
-            const min = Math.min(...values);
-            const max = Math.max(...values);
+            let sum = 0;
+            let min = Infinity;
+            let max = -Infinity;
+            for (const d of selectedData) {
+                const value = d.cumulativeTotal ?? d.value ?? d.y ?? 0;
+                sum += value;
+                min = Math.min(min, value);
+                max = Math.max(max, value);
+            }
 
             return {
                 count: selectedData.length,

@@ -13,19 +13,18 @@ import {
     niceDomain,
     isAnchoredBar,
     barKind,
-    XScale,
+    layoutCategories,
     ConfidenceBandConfig,
     MilestoneConfig,
     Milestone,
 } from "./config.js";
-import { prepareData } from "./lifecycle.js";
+import { isValidChartData, prepareData } from "./lifecycle.js";
 import { resolveStyle, resolvedThemeName, ResolvedStyle } from "./style.js";
 import {
     RenderContext,
     AnySelection,
     layer,
     barX,
-    barWidth,
     formatBarValue,
     drawBackground,
     drawLegend,
@@ -39,7 +38,7 @@ import {
     drawConnectors,
     drawTrendLine,
     drawConfidenceBands,
-    overlayValues,
+    resolveOverlays,
     drawMilestones,
 } from "./render.js";
 import { createTooltipSystem, escapeHtml, TooltipSystem } from "../tooltip.js";
@@ -75,30 +74,14 @@ function prefersReducedMotion(): boolean {
     }
 }
 
-function isValidChartData(data: unknown): data is ChartData[] {
-    return (
-        Array.isArray(data) &&
-        data.every(
-            item =>
-                item &&
-                typeof item.label === "string" &&
-                (item.subtotal === true ||
-                    (Array.isArray(item.stacks) &&
-                        item.stacks.every(
-                            (stack: { value?: unknown; color?: unknown } | null) =>
-                                stack &&
-                                typeof stack.value === "number" &&
-                                Number.isFinite(stack.value) &&
-                                (stack.color === undefined || typeof stack.color === "string")
-                        )))
-        )
-    );
-}
-
 export function waterfallChart(): WaterfallChart {
     const config: ChartConfig = {
         ...defaultConfig,
         margin: { ...defaultConfig.margin },
+        brushOptions: { ...defaultConfig.brushOptions },
+        tooltipConfig: { ...defaultConfig.tooltipConfig },
+        exportConfig: { ...defaultConfig.exportConfig },
+        zoomConfig: { ...defaultConfig.zoomConfig },
         advancedColorConfig: { ...defaultConfig.advancedColorConfig },
         confidenceBandConfig: { ...defaultConfig.confidenceBandConfig },
         milestoneConfig: { ...defaultConfig.milestoneConfig, milestones: [...defaultConfig.milestoneConfig.milestones] },
@@ -229,6 +212,7 @@ export function waterfallChart(): WaterfallChart {
             svg = existing.enter().append("svg").attr("class", "mintwaterfall").merge(existing);
         }
         const svgNode = svg.node() as SVGSVGElement;
+        svg.select(":scope > text.mw-error").remove();
 
         let state = states.get(svgNode);
         if (!state) {
@@ -275,11 +259,10 @@ export function waterfallChart(): WaterfallChart {
         const style = resolveStyle(config);
         const horizontal = config.orientation === "horizontal";
         const yDomain = computeYDomain(processed, config.stacked);
-        if (!horizontal) {
-            for (const v of overlayValues(processed, config)) {
-                yDomain[0] = Math.min(yDomain[0], v);
-                yDomain[1] = Math.max(yDomain[1], v);
-            }
+        const overlays = resolveOverlays(processed, config);
+        for (const v of overlays.values) {
+            yDomain[0] = Math.min(yDomain[0], v);
+            yDomain[1] = Math.max(yDomain[1], v);
         }
         const labelText = (d: ProcessedData): string => {
             const text = formatBarValue(d, config.formatNumber);
@@ -344,22 +327,6 @@ export function waterfallChart(): WaterfallChart {
         const baseRange: [number, number] = horizontal ? [margins.top, height - margins.bottom] : [margins.left, width - margins.right];
         const t = zoomOn ? state.transform : d3.zoomIdentity;
         const range = baseRange.map(v => t.applyX(v)) as [number, number];
-        let xScale: XScale;
-        if (config.scaleType === "time" && !horizontal) {
-            const dates = processed.map(d => new Date(d.label));
-            xScale = d3
-                .scaleTime()
-                .domain(d3.extent(dates) as [Date, Date])
-                .range(range);
-        } else {
-            const padding = Math.max(0, Math.min(0.95, config.barPadding));
-            xScale = d3
-                .scaleBand()
-                .domain(processed.map(d => d.label))
-                .range(range)
-                .paddingInner(padding)
-                .paddingOuter(padding / 2);
-        }
 
         const ctx: RenderContext = {
             config,
@@ -367,9 +334,10 @@ export function waterfallChart(): WaterfallChart {
             width,
             height,
             margins,
-            xScale,
+            ...layoutCategories(processed, range, config),
             yScale,
             data: processed,
+            milestones: overlays.milestones,
             duration: durationOverride ?? (prefersReducedMotion() ? 0 : Math.max(0, config.duration)),
             rotateXLabels: layout.rotateXLabels,
             wrappedXLabels: layout.wrappedXLabels,
@@ -400,9 +368,9 @@ export function waterfallChart(): WaterfallChart {
         const clipRect = clip
             .enter()
             .append("clipPath")
-            .attr("id", (id: string) => id)
             .call(cp => cp.append("rect"))
             .merge(clip)
+            .attr("id", (id: string) => id)
             .select("rect");
         // Clip horizontally only when zooming (otherwise edge value labels may overhang the plot)
         clipRect
@@ -453,7 +421,7 @@ export function waterfallChart(): WaterfallChart {
             pending = requestAnimationFrame(() => {
                 pending = null;
                 const s = states.get(svgNode);
-                if (s && config.responsive) renderElement(node, s.data, 0);
+                if (s === state && config.responsive) renderElement(node, s.data, 0);
             });
         });
         state.resize.observe(node);
@@ -470,7 +438,7 @@ export function waterfallChart(): WaterfallChart {
             .style("cursor", clickable ? "pointer" : "")
             .style("outline", "none")
             .style("transition", "opacity 140ms ease")
-            .on("mouseenter", function (this: SVGGElement, event: MouseEvent, d: ProcessedData) {
+            .on("mouseenter.mintwaterfall", function (this: SVGGElement, event: MouseEvent, d: ProcessedData) {
                 applyEmphasis(svg, new Set([d.label]));
                 if (config.enableTooltips) {
                     getTooltip()
@@ -486,30 +454,30 @@ export function waterfallChart(): WaterfallChart {
                 }
                 listeners.call("barMouseover", this, event, d);
             })
-            .on("mousemove", (event: MouseEvent) => {
+            .on("mousemove.mintwaterfall", (event: MouseEvent) => {
                 if (config.enableTooltips && tooltip) tooltip.move(event);
             })
-            .on("mouseleave", function (this: SVGGElement, event: MouseEvent, d: ProcessedData) {
+            .on("mouseleave.mintwaterfall", function (this: SVGGElement, event: MouseEvent, d: ProcessedData) {
                 const state = states.get(svg.node());
                 applyEmphasis(svg, state ? state.emphasis : null);
                 if (tooltip) tooltip.hide();
                 listeners.call("barMouseout", this, event, d);
             })
-            .on("click", function (this: SVGGElement, event: MouseEvent, d: ProcessedData) {
+            .on("click.mintwaterfall", function (this: SVGGElement, event: MouseEvent, d: ProcessedData) {
                 listeners.call("barClick", this, event, d);
             })
-            .on("focus", function (this: SVGGElement, event: FocusEvent, d: ProcessedData) {
+            .on("focus.mintwaterfall", function (this: SVGGElement, event: FocusEvent, d: ProcessedData) {
                 applyEmphasis(svg, new Set([d.label]));
                 d3.select(this).selectAll("rect").attr("stroke", ctx.style.text).attr("stroke-width", 2);
                 listeners.call("barFocus", this, event, d);
             })
-            .on("blur", function (this: SVGGElement) {
+            .on("blur.mintwaterfall", function (this: SVGGElement) {
                 const state = states.get(svg.node());
                 applyEmphasis(svg, state ? state.emphasis : null);
                 d3.select(this).selectAll("rect.waterfall-bar").attr("stroke", null).attr("stroke-width", null);
                 d3.select(this).selectAll("rect.stack").attr("stroke", ctx.style.surface).attr("stroke-width", 1);
             })
-            .on("keydown", function (this: SVGGElement, event: KeyboardEvent, d: ProcessedData) {
+            .on("keydown.mintwaterfall", function (this: SVGGElement, event: KeyboardEvent, d: ProcessedData) {
                 const nodes = barsLayer.selectAll("g.bar-group").nodes() as SVGGElement[];
                 const index = nodes.indexOf(this);
                 let target: SVGGElement | undefined;
@@ -543,22 +511,24 @@ export function waterfallChart(): WaterfallChart {
 
     function configureBrush(svg: AnySelection, brushLayer: AnySelection, ctx: RenderContext, state: ElementState): void {
         if (!config.enableBrush || ctx.horizontal) {
-            brushLayer.on(".brush", null).selectAll("*").remove();
+            brushLayer.on(".brush", null).property("__brush", null).selectAll("*").remove();
             state.emphasis = null;
             state.brush = null;
             return;
         }
         const { margins, width, height } = ctx;
-        const w = barWidth(ctx);
+        const w = ctx.barWidth;
         const brush = d3
             .brushX()
             // With zoom enabled, Shift+drag is reserved for panning
             .filter((event: MouseEvent) => !event.ctrlKey && !event.button && !(config.enableZoom && event.shiftKey))
             .keyModifiers(!config.enableZoom)
-            .extent([
-                [margins.left, margins.top],
-                [width - margins.right, height - margins.bottom],
-            ])
+            .extent(
+                config.brushOptions.extent ?? [
+                    [margins.left, margins.top],
+                    [width - margins.right, height - margins.bottom],
+                ]
+            )
             .on("end", (event: d3.D3BrushEvent<unknown>) => {
                 if (!event.sourceEvent) return;
                 let selected: ProcessedData[] = [];
@@ -575,6 +545,7 @@ export function waterfallChart(): WaterfallChart {
                 applyEmphasis(svg, state.emphasis);
                 listeners.call("brushSelection", svg.node(), event, selected);
             });
+        if (config.brushOptions.handleSize !== undefined) brush.handleSize(config.brushOptions.handleSize);
         state.brush = brush;
         brushLayer.call(brush);
         brushLayer
@@ -622,7 +593,8 @@ export function waterfallChart(): WaterfallChart {
                         typeof requestAnimationFrame === "function" ? requestAnimationFrame : (cb: () => void) => setTimeout(cb, 16);
                     s.frame = raf(() => {
                         s.frame = null;
-                        renderElement(svgNode, s.data, 0);
+                        // Rendering the SVG directly would detach the container's resize observer.
+                        if (s.container) renderElement(s.container, s.data, 0);
                     }) as unknown as number;
                 }
             });
@@ -641,40 +613,93 @@ export function waterfallChart(): WaterfallChart {
             .translateExtent((config.zoomConfig.translateExtent as [[number, number], [number, number]]) || extent);
     }
 
+    function releaseElement(svgNode: SVGSVGElement): void {
+        const svg = d3.select(svgNode);
+        const state = states.get(svgNode);
+        if (state) {
+            if (state.zoom) svg.on(".zoom", null).property("__zoom", null);
+            if (state.brush) svg.select(".brush-layer").on(".brush", null).property("__brush", null);
+            svg.selectAll(".bars-layer g.bar-group").on(".mintwaterfall", null).attr("tabindex", null);
+            state.container = null;
+            state.resize?.disconnect();
+            if (state.frame !== null) {
+                if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(state.frame);
+                else clearTimeout(state.frame);
+            }
+            states.delete(svgNode);
+        }
+        renderedSvgs.delete(svgNode);
+        if (lastSvg === svgNode) {
+            lastSvg = null;
+            lastProcessed = [];
+        }
+    }
+
+    function clearElement(node: Element, errorMessage?: string): void {
+        if (!node?.nodeName) return;
+        const svgNode =
+            node.nodeName.toLowerCase() === "svg"
+                ? (node as SVGSVGElement)
+                : node.querySelector<SVGSVGElement>(":scope > svg.mintwaterfall");
+        if (!svgNode) return;
+        // A failed render already released its listeners and state.
+        if (!states.has(svgNode)) {
+            const error = svgNode.querySelector(":scope > text.mw-error");
+            if (error) (node === svgNode ? error : svgNode).remove();
+            return;
+        }
+        releaseElement(svgNode);
+        tooltip?.hide();
+        if (node !== svgNode && errorMessage === undefined) {
+            svgNode.remove();
+        } else {
+            const svg = d3.select(svgNode);
+            svg.selectAll(":scope > :is(title, .waterfall-container, .legend-group, .mw-background, .mw-defs)").remove();
+            svg.attr("role", null).attr("aria-roledescription", null).attr("aria-label", null);
+            if (errorMessage !== undefined) {
+                svg.append("text")
+                    .attr("class", "mw-error")
+                    .attr("x", "50%")
+                    .attr("y", "50%")
+                    .attr("text-anchor", "middle")
+                    .attr("fill", "#ef4444")
+                    .style("font-size", "14px")
+                    .text(`Chart error: ${errorMessage}`);
+            }
+        }
+    }
+
     const chart: WaterfallChart = function chart(selection: d3.Selection<any, any, any, any>): void {
         selection.each(function (this: Element, datum: ChartData[]) {
             const data = Array.isArray(datum) ? datum : boundData;
             if (!data || !Array.isArray(data)) {
                 console.warn("MintWaterfall: Invalid data provided. Expected an array.");
+                clearElement(this);
                 return;
             }
             if (data.length === 0) {
                 console.warn("MintWaterfall: Empty data array provided.");
+                clearElement(this);
                 return;
             }
             if (!isValidChartData(data)) {
                 console.error(
                     "MintWaterfall: Invalid data structure. Each item needs a 'label' string and either a 'stacks' array of { value: number, color?: string } or 'subtotal: true'."
                 );
+                clearElement(this);
+                return;
+            }
+            const labels = new Set(data.map(d => d.label));
+            if (labels.size !== data.length || (config.showTotal && labels.has(config.totalLabel))) {
+                console.error("MintWaterfall: Bar labels must be unique, including the total label.");
+                clearElement(this);
                 return;
             }
             try {
                 renderElement(this, data);
             } catch (error: unknown) {
                 console.error("MintWaterfall rendering error:", error);
-                if (!this || typeof this.nodeName !== "string") return;
-                const target = d3.select(this);
-                const svg: AnySelection = this.nodeName.toLowerCase() === "svg" ? target : target.select("svg");
-                if (svg && !svg.empty()) {
-                    svg.selectAll("*").remove();
-                    svg.append("text")
-                        .attr("x", config.width / 2)
-                        .attr("y", config.height / 2)
-                        .attr("text-anchor", "middle")
-                        .attr("fill", "#ef4444")
-                        .style("font-size", "14px")
-                        .text(`Chart error: ${error instanceof Error ? error.message : String(error)}`);
-                }
+                clearElement(this, error instanceof Error ? error.message : String(error));
             }
         });
     } as any;
@@ -688,71 +713,63 @@ export function waterfallChart(): WaterfallChart {
         };
     }
 
-    chart.width = accessor(
-        () => config.width,
-        v => {
-            config.width = v;
-        }
-    );
-    chart.height = accessor(
-        () => config.height,
-        v => {
-            config.height = v;
-        }
-    );
-    chart.margin = accessor(
-        () => config.margin,
-        v => {
-            config.margin = v;
-        }
-    );
-    chart.stacked = accessor(
-        () => config.stacked,
-        v => {
-            config.stacked = v;
-        }
-    );
-    chart.showTotal = accessor(
-        () => config.showTotal,
-        v => {
-            config.showTotal = v;
-        }
-    );
-    chart.totalLabel = accessor(
-        () => config.totalLabel,
-        v => {
-            config.totalLabel = v;
-        }
-    );
+    // Direct settings map one-to-one to ChartConfig. Bind settings with side effects below.
+    function bindSetting<K extends keyof ChartConfig & keyof WaterfallChart>(key: K): void {
+        chart[key] = accessor(
+            () => config[key],
+            value => {
+                config[key] = value;
+            }
+        );
+    }
+
+    const settings = [
+        "width",
+        "height",
+        "margin",
+        "stacked",
+        "showTotal",
+        "totalLabel",
+        "barPadding",
+        "duration",
+        "ease",
+        "formatNumber",
+        "enableBrush",
+        "brushOptions",
+        "staggeredAnimations",
+        "staggerDelay",
+        "scaleType",
+        "showTrendLine",
+        "trendLineColor",
+        "trendLineWidth",
+        "trendLineStyle",
+        "trendLineOpacity",
+        "trendLineType",
+        "trendLineWindow",
+        "trendLineDegree",
+        "enableAccessibility",
+        "tooltipConfig",
+        "enableExport",
+        "exportConfig",
+        "enableZoom",
+        "zoomConfig",
+        "responsive",
+        "showValueLabels",
+        "showConnectors",
+        "showGrid",
+        "barRadius",
+        "tooltipContent",
+        "valueLabel",
+        "showLegend",
+        "colorMode",
+    ] as const;
+    settings.forEach(bindSetting);
+
     chart.totalColor = accessor(
         () => config.totalColor,
         v => {
             config.totalColor = v;
             totalColorOverride = true;
-        }
-    );
-    chart.barPadding = accessor(
-        () => config.barPadding,
-        v => {
-            config.barPadding = v;
-        }
-    );
-    chart.duration = accessor(
-        () => config.duration,
-        v => {
-            config.duration = v;
-        }
-    );
-    chart.ease = accessor(
-        () => config.ease,
-        v => {
-            config.ease = v;
-        }
-    );
-    chart.formatNumber = accessor(
-        () => config.formatNumber,
-        v => {
-            config.formatNumber = v;
         }
     );
     chart.theme = accessor(
@@ -773,173 +790,11 @@ export function waterfallChart(): WaterfallChart {
             }
         }
     );
-    chart.enableBrush = accessor(
-        () => config.enableBrush,
-        v => {
-            config.enableBrush = v;
-        }
-    );
-    chart.brushOptions = accessor(
-        () => config.brushOptions,
-        v => {
-            config.brushOptions = v;
-        }
-    );
-    chart.staggeredAnimations = accessor(
-        () => config.staggeredAnimations,
-        v => {
-            config.staggeredAnimations = v;
-        }
-    );
-    chart.staggerDelay = accessor(
-        () => config.staggerDelay,
-        v => {
-            config.staggerDelay = v;
-        }
-    );
-    chart.scaleType = accessor(
-        () => config.scaleType,
-        v => {
-            config.scaleType = v;
-        }
-    );
-    chart.showTrendLine = accessor(
-        () => config.showTrendLine,
-        v => {
-            config.showTrendLine = v;
-        }
-    );
-    chart.trendLineColor = accessor(
-        () => config.trendLineColor,
-        v => {
-            config.trendLineColor = v;
-        }
-    );
-    chart.trendLineWidth = accessor(
-        () => config.trendLineWidth,
-        v => {
-            config.trendLineWidth = v;
-        }
-    );
-    chart.trendLineStyle = accessor(
-        () => config.trendLineStyle,
-        v => {
-            config.trendLineStyle = v;
-        }
-    );
-    chart.trendLineOpacity = accessor(
-        () => config.trendLineOpacity,
-        v => {
-            config.trendLineOpacity = v;
-        }
-    );
-    chart.trendLineType = accessor(
-        () => config.trendLineType,
-        v => {
-            config.trendLineType = v;
-        }
-    );
-    chart.trendLineWindow = accessor(
-        () => config.trendLineWindow,
-        v => {
-            config.trendLineWindow = v;
-        }
-    );
-    chart.trendLineDegree = accessor(
-        () => config.trendLineDegree,
-        v => {
-            config.trendLineDegree = v;
-        }
-    );
-    chart.enableAccessibility = accessor(
-        () => config.enableAccessibility,
-        v => {
-            config.enableAccessibility = v;
-        }
-    );
     chart.enableTooltips = accessor(
         () => config.enableTooltips,
         v => {
             config.enableTooltips = v;
             if (!v && tooltip) tooltip.hide();
-        }
-    );
-    chart.tooltipConfig = accessor(
-        () => config.tooltipConfig,
-        v => {
-            config.tooltipConfig = v;
-        }
-    );
-    chart.enableExport = accessor(
-        () => config.enableExport,
-        v => {
-            config.enableExport = v;
-        }
-    );
-    chart.exportConfig = accessor(
-        () => config.exportConfig,
-        v => {
-            config.exportConfig = v;
-        }
-    );
-    chart.enableZoom = accessor(
-        () => config.enableZoom,
-        v => {
-            config.enableZoom = v;
-        }
-    );
-    chart.zoomConfig = accessor(
-        () => config.zoomConfig,
-        v => {
-            config.zoomConfig = v;
-        }
-    );
-    chart.responsive = accessor(
-        () => config.responsive,
-        v => {
-            config.responsive = v;
-        }
-    );
-    chart.showValueLabels = accessor(
-        () => config.showValueLabels,
-        v => {
-            config.showValueLabels = v;
-        }
-    );
-    chart.showConnectors = accessor(
-        () => config.showConnectors,
-        v => {
-            config.showConnectors = v;
-        }
-    );
-    chart.showGrid = accessor(
-        () => config.showGrid,
-        v => {
-            config.showGrid = v;
-        }
-    );
-    chart.barRadius = accessor(
-        () => config.barRadius,
-        v => {
-            config.barRadius = v;
-        }
-    );
-    chart.tooltipContent = accessor(
-        () => config.tooltipContent,
-        v => {
-            config.tooltipContent = v;
-        }
-    );
-    chart.valueLabel = accessor(
-        () => config.valueLabel,
-        v => {
-            config.valueLabel = v;
-        }
-    );
-    chart.showLegend = accessor(
-        () => config.showLegend,
-        v => {
-            config.showLegend = v;
         }
     );
     chart.orientation = accessor(
@@ -954,12 +809,7 @@ export function waterfallChart(): WaterfallChart {
             config.advancedColorConfig.enabled = v;
         }
     );
-    chart.colorMode = accessor(
-        () => config.colorMode,
-        v => {
-            config.colorMode = v;
-        }
-    );
+
     chart.colorTheme = accessor(
         () => config.advancedColorConfig.themeName || "default",
         v => {
@@ -1057,20 +907,7 @@ export function waterfallChart(): WaterfallChart {
             tooltip.destroy();
             tooltip = null;
         }
-        renderedSvgs.forEach(svgNode => {
-            const svg = d3.select(svgNode);
-            svg.on(".zoom", null);
-            svg.select(".brush-layer").on(".brush", null);
-            const state = states.get(svgNode);
-            if (state) {
-                state.zoom = null;
-                if (state.resize) state.resize.disconnect();
-                state.resize = null;
-                if (state.frame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(state.frame);
-                state.frame = null;
-            }
-        });
-        renderedSvgs.clear();
+        renderedSvgs.forEach(releaseElement);
         if (colorSchemeQuery) {
             colorSchemeQuery.removeEventListener?.("change", onColorSchemeChange);
             colorSchemeQuery = null;

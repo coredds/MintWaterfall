@@ -108,7 +108,56 @@ test.describe("brush and zoom", () => {
     });
 });
 
+test.describe("calendar dates west of UTC", () => {
+    test.use({ timezoneId: "America/Sao_Paulo" });
+
+    test("date-only values stay in their month and timestamps use the local calendar", async ({ page, errors }) => {
+        await openFixture(page);
+        const periods = await page.evaluate(() => {
+            const { MintWaterfall } = window as any;
+            const rows = [
+                { date: "2026-03-01", amount: 10 },
+                { date: "2026-03-01T00:30:00Z", amount: 20 },
+                { date: "2026-03-31", amount: 5 },
+            ];
+            return MintWaterfall.createTemporalWaterfall(rows, "date", "amount", "month").map(
+                (bar: { label: string; stacks: { value: number }[] }) => [bar.label, bar.stacks[0].value]
+            );
+        });
+        expect(periods).toEqual([
+            ["2026-02-01", 20],
+            ["2026-03-01", 15],
+        ]);
+        expect(errors).toEqual([]);
+    });
+});
+
 test.describe("responsive layout", () => {
+    test("resizing the container still updates the viewBox after a wheel zoom", async ({ page, errors }) => {
+        await openFixture(page);
+        await page.evaluate(() => {
+            const { MintWaterfall, d3 } = window as any;
+            const chart = MintWaterfall.waterfallChart().responsive(true).enableZoom(true).duration(0);
+            d3.select("#chart")
+                .style("width", "720px")
+                .datum([
+                    { label: "A", stacks: [{ value: 10 }] },
+                    { label: "B", stacks: [{ value: -5 }] },
+                ])
+                .call(chart);
+        });
+        const svg = page.locator("#chart svg");
+        const bar = svg.locator("g.bar-group").first();
+        const before = await bar.getAttribute("transform");
+        await expect(svg).toHaveAttribute("viewBox", /^0 0 720 /);
+        await svg.hover();
+        await page.mouse.wheel(0, -300);
+        await expect.poll(() => bar.getAttribute("transform")).not.toBe(before);
+        await page.locator("#chart").evaluate(el => (el.style.width = "480px"));
+        await expect(svg).toHaveAttribute("viewBox", /^0 0 480 /);
+        expect(errors).toEqual([]);
+    });
+
     test("lays out at the container width and re-lays out on resize", async ({ page }) => {
         await page.setViewportSize({ width: 390, height: 844 });
         await openDemo(page);
@@ -170,6 +219,43 @@ test.describe("export", () => {
         expect([result.w, result.h]).toEqual([1280, 680]);
         expect(result.corner.slice(0, 3)).toEqual([15, 23, 42]); // dark theme background, not white
         expect(result.svgHasEuro).toBe(true);
+    });
+
+    test("PDF export rejects a failed image insertion and releases intermediate URLs", async ({ page, errors }) => {
+        await openFixture(page);
+        const result = await page.evaluate(async () => {
+            const { MintWaterfall: MW, d3 } = window as any;
+            class BrokenPDF {
+                internal = { pageSize: { getWidth: () => 297, getHeight: () => 210 } };
+                addImage() {
+                    throw new Error("Image insertion failed");
+                }
+            }
+            const container = d3.select("#chart");
+            container.datum([{ label: "A", stacks: [{ value: 5 }] }]).call(MW.waterfallChart());
+            const live = new Set<string>();
+            const create = URL.createObjectURL.bind(URL);
+            const revoke = URL.revokeObjectURL.bind(URL);
+            URL.createObjectURL = blob => {
+                const url = create(blob);
+                live.add(url);
+                return url;
+            };
+            URL.revokeObjectURL = url => {
+                live.delete(url);
+                revoke(url);
+            };
+            const message = await Promise.race([
+                MW.createExportSystem()
+                    .exportPDF(container, { jsPDF: BrokenPDF })
+                    .catch((error: Error) => error.message),
+                new Promise(resolve => setTimeout(() => resolve("still waiting"), 3000)),
+            ]);
+            return { message, outstanding: live.size };
+        });
+        expect(result.message).toContain("Image insertion failed");
+        expect(result.outstanding).toBe(0);
+        expect(errors).toEqual([]);
     });
 
     test("PDF export finds jsPDF's UMD global (window.jspdf.jsPDF) and embeds the PNG", async ({ page }) => {

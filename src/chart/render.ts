@@ -3,15 +3,13 @@ import * as d3 from "d3";
 import {
     ChartConfig,
     ProcessedData,
+    Milestone,
     MarginConfig,
-    getBarWidth,
-    getBarPosition,
-    getBarCenter,
+    CategoryLayout,
     isBandScale,
     truncateLabel,
     barKind,
     BarKind,
-    XScale,
     YScale,
     getBarExtent,
     isAnchoredBar,
@@ -20,15 +18,15 @@ import { ResolvedStyle } from "./style.js";
 import { computeScenarioTotals, createWaterfallConfidenceBands, createWaterfallMilestones, ScenarioBaseline } from "../shapes.js";
 import { getAdvancedBarColor, getThemeColorPalette, ThemeCollection } from "../themes.js";
 
-export interface RenderContext {
+export interface RenderContext extends CategoryLayout {
     config: ChartConfig;
     style: ResolvedStyle;
     width: number;
     height: number;
     margins: MarginConfig;
-    xScale: XScale;
     yScale: YScale;
     data: ProcessedData[];
+    milestones: Milestone[];
     /** Effective animation duration (0 disables transitions). */
     duration: number;
     rotateXLabels: boolean;
@@ -235,28 +233,8 @@ export function plotWidth(ctx: RenderContext): number {
     return ctx.width - ctx.margins.left - ctx.margins.right;
 }
 
-const barWidthCache = new WeakMap<RenderContext, number>();
-
-export function barWidth(ctx: RenderContext): number {
-    let w = barWidthCache.get(ctx);
-    if (w === undefined) {
-        w = getBarWidth(
-            ctx.xScale,
-            ctx.data.map(d => d.label),
-            plotWidth(ctx)
-        );
-        barWidthCache.set(ctx, w);
-    }
-    return w;
-}
-
-/** Centre-x lookup for shape helpers (works for band and time scales). */
-export function xCenter(ctx: RenderContext): (label: string) => number {
-    return (label: string) => getBarCenter(ctx.xScale, label);
-}
-
 export function barX(ctx: RenderContext, d: ProcessedData): number {
-    return getBarPosition(ctx.xScale, d.label, barWidth(ctx));
+    return ctx.center(d.label) - ctx.barWidth / 2;
 }
 
 /** Signed, human-friendly label for a bar: deltas get +/−, totals do not. */
@@ -439,6 +417,15 @@ export function drawAxes(container: AnySelection, ctx: RenderContext): void {
         .tickPadding(10);
     // Not transitioned: d3-axis would re-apply text/dy at transition start and undo wrapping/rotation
     xAxisGroup.interrupt().call(xAxis);
+    xAxisGroup
+        .selectAll<SVGTextElement, number>("text.time-total")
+        .data(ctx.timeTotalX === undefined ? [] : [ctx.timeTotalX])
+        .join("text")
+        .attr("class", "time-total")
+        .attr("x", x => x)
+        .attr("y", 10)
+        .attr("dy", "0.71em")
+        .text(config.totalLabel);
     xAxisGroup.select(".domain").attr("stroke", style.axis).attr("stroke-width", 1).attr("shape-rendering", "crispEdges");
     styleAxisText(xAxisGroup, ctx);
     xAxisGroup.selectAll(".tick text").style("font-weight", "500");
@@ -481,7 +468,7 @@ function roundedRadius(ctx: RenderContext, w: number, h: number): number {
 export function drawBars(container: AnySelection, ctx: RenderContext): AnySelection {
     const { data } = ctx;
     const barsGroup = layer(container, "bars-group");
-    const w = barWidth(ctx);
+    const w = ctx.barWidth;
     const stagger = ctx.config.staggeredAnimations ? (_d: unknown, i: number) => i * ctx.config.staggerDelay : undefined;
 
     const barGroups = barsGroup.selectAll<SVGGElement, ProcessedData>("g.bar-group").data(data, (d: ProcessedData) => d.label);
@@ -494,7 +481,8 @@ export function drawBars(container: AnySelection, ctx: RenderContext): AnySelect
         .attr("class", "bar-group")
         .attr("transform", (d: ProcessedData) => categoryTranslate(ctx, barX(ctx, d)));
 
-    const merged = entered.merge(barGroups);
+    // Keyboard navigation and screen readers traverse the document in DOM order.
+    const merged = entered.merge(barGroups).order();
     merged
         .classed("is-total", (d: ProcessedData) => Boolean(d.isTotal))
         .classed("is-subtotal", (d: ProcessedData) => Boolean(d.isSubtotal))
@@ -608,7 +596,7 @@ function drawStackSegments(group: AnySelection, d: ProcessedData, w: number, ctx
 export function drawValueLabels(container: AnySelection, ctx: RenderContext): void {
     const { yScale, style, config } = ctx;
     const labelsGroup = layer(container, "labels-group").attr("aria-hidden", "true");
-    const w = barWidth(ctx);
+    const w = ctx.barWidth;
     const visible = config.showValueLabels && ctx.valueLabelFontSize > 0;
     const data = visible ? ctx.data.filter(d => (d.barTotal !== 0 || isAnchoredBar(d)) && ctx.labelText(d) !== "") : [];
 
@@ -661,7 +649,7 @@ export function drawConnectors(container: AnySelection, ctx: RenderContext): voi
     const { data, yScale, config, style } = ctx;
     const group = layer(container, "connectors-group").attr("aria-hidden", "true");
     const show = config.showConnectors && !config.stacked && data.length > 1;
-    const w = barWidth(ctx);
+    const w = ctx.barWidth;
 
     const connectorData: Connector[] = [];
     if (show) {
@@ -758,7 +746,7 @@ export function drawTrendLine(container: AnySelection, ctx: RenderContext): void
         return;
     }
     const group = layer(container, "trend-group").attr("aria-hidden", "true");
-    const w = barWidth(ctx);
+    const w = ctx.barWidth;
     // Totals/subtotals repeat an existing running total, so they would double-weight the fit
     const series = data.filter(d => !isAnchoredBar(d));
     const values = computeTrendValues(
@@ -805,20 +793,25 @@ function scenarioBaseline(data: ProcessedData[]): ScenarioBaseline {
 }
 
 /**
- * Values drawn by the confidence band and milestone overlays (vertical charts only),
- * so the value axis can be widened to keep them inside the plot.
+ * Keep axis bounds and rendered markers in sync when the data changes.
  */
-export function overlayValues(data: ProcessedData[], config: ChartConfig): number[] {
+export function resolveOverlays(data: ProcessedData[], config: ChartConfig): { values: number[]; milestones: Milestone[] } {
+    if (config.orientation === "horizontal") return { values: [], milestones: [] };
     const values: number[] = [];
+    const milestones: Milestone[] = [];
     const { scenarios } = config.confidenceBandConfig;
     if (config.confidenceBandConfig.enabled && scenarios) {
         for (const t of computeScenarioTotals(scenarioBaseline(data), scenarios)) values.push(t.optimistic, t.pessimistic);
     }
     if (config.milestoneConfig.enabled) {
         const labels = new Set(data.map(d => d.label));
-        for (const m of config.milestoneConfig.milestones) if (labels.has(m.label)) values.push(m.value);
+        for (const marker of config.milestoneConfig.milestones) {
+            if (!labels.has(marker.label) || !Number.isFinite(marker.value)) continue;
+            milestones.push(marker);
+            values.push(marker.value);
+        }
     }
-    return values.filter(Number.isFinite);
+    return { values: values.filter(Number.isFinite), milestones };
 }
 
 export function drawConfidenceBands(container: AnySelection, ctx: RenderContext): void {
@@ -828,7 +821,7 @@ export function drawConfidenceBands(container: AnySelection, ctx: RenderContext)
         return;
     }
     const group = layer(container, "confidence-bands-group").attr("aria-hidden", "true");
-    const bands = createWaterfallConfidenceBands(scenarioBaseline(data), config.confidenceBandConfig.scenarios, xCenter(ctx), yScale);
+    const bands = createWaterfallConfidenceBands(scenarioBaseline(data), config.confidenceBandConfig.scenarios, ctx.center, yScale);
 
     const band = group.selectAll<SVGPathElement, string>("path.confidence-band").data([bands.confidencePath]);
     animate(band.enter().append("path").attr("class", "confidence-band").merge(band), ctx)
@@ -861,13 +854,12 @@ export function drawConfidenceBands(container: AnySelection, ctx: RenderContext)
 }
 
 export function drawMilestones(container: AnySelection, ctx: RenderContext): void {
-    const { config, yScale } = ctx;
-    if (!config.milestoneConfig.enabled || config.milestoneConfig.milestones.length === 0 || ctx.horizontal) {
+    if (ctx.milestones.length === 0) {
         container.selectAll(".milestones-group").remove();
         return;
     }
     const group = layer(container, "milestones-group");
-    const markers = createWaterfallMilestones(config.milestoneConfig.milestones, xCenter(ctx), yScale);
+    const markers = createWaterfallMilestones(ctx.milestones, ctx.center, ctx.yScale);
 
     const sel = group.selectAll<SVGPathElement, Marker>("path.milestone-marker").data(markers);
     sel.exit().remove();

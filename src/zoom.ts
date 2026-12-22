@@ -110,8 +110,16 @@ export function createZoomSystem(): ZoomSystem {
             zoomBehavior.wheelDelta(config.wheelDelta);
         }
 
+        const constrain = zoomBehavior.constrain();
+        zoomBehavior.constrain((transform, extent, bounds) => limitTranslation(constrain(transform, extent, bounds)));
         updateTranslateExtent();
         return zoomBehavior;
+    }
+
+    function limitTranslation(transform: d3.ZoomTransform): d3.ZoomTransform {
+        const { x, y } = config.constrain;
+        if (x && y) return transform;
+        return d3.zoomIdentity.translate(x ? transform.x : 0, y ? transform.y : 0).scale(transform.k);
     }
 
     function defaultFilter(event: any): boolean {
@@ -144,15 +152,7 @@ export function createZoomSystem(): ZoomSystem {
     }
 
     function handleZoom(event: d3.D3ZoomEvent<any, any>): void {
-        currentTransform = event.transform;
-
-        // Apply constraints if specified
-        if (!config.constrain.x) {
-            currentTransform = currentTransform.translate(-currentTransform.x, 0);
-        }
-        if (!config.constrain.y) {
-            currentTransform = currentTransform.translate(0, -currentTransform.y);
-        }
+        currentTransform = limitTranslation(event.transform);
 
         // Apply transform to chart elements
         if (chartContainer) {
@@ -168,7 +168,7 @@ export function createZoomSystem(): ZoomSystem {
 
     function handleZoomEnd(event: d3.D3ZoomEvent<any, any>): void {
         const eventData: ZoomEventData = {
-            transform: event.transform,
+            transform: limitTranslation(event.transform),
             sourceEvent: event.sourceEvent,
         };
         listeners.call("zoomend", undefined, eventData);
@@ -225,53 +225,53 @@ export function createZoomSystem(): ZoomSystem {
         return null;
     }
 
-    // Enable zoom
+    function bind(): void {
+        if (!chartContainer || !config.enabled) return;
+        chartContainer.call(createZoomBehavior());
+        const node = chartContainer.node();
+        if (node) currentTransform = d3.zoomTransform(node);
+    }
+
+    function unbind(): void {
+        if (!zoomBehavior) return;
+        // Pending D3 wheel gestures may still emit an end event after detach.
+        zoomBehavior.on("start zoom end", null);
+        if (config.enabled) chartContainer?.on(".zoom", null);
+        chartContainer?.interrupt("mintwaterfall-zoom");
+        zoomBehavior = null;
+    }
+
     function enable(): ZoomSystem {
-        config.enabled = true;
-        if (zoomBehavior && chartContainer) {
-            chartContainer.call(zoomBehavior);
-        }
-        return zoomSystem;
+        return configure({ enabled: true });
     }
 
-    // Disable zoom
     function disable(): ZoomSystem {
-        config.enabled = false;
-        if (chartContainer) {
-            chartContainer.on(".zoom", null);
-        }
-        return zoomSystem;
+        return configure({ enabled: false });
     }
 
-    // Attach zoom to container
     function attach(container: d3.Selection<any, any, any, any>): ZoomSystem {
+        if (chartContainer) detach();
         chartContainer = container;
-
-        if (config.enabled) {
-            const behavior = createZoomBehavior();
-            container.call(behavior);
-        }
-
+        bind();
         return zoomSystem;
     }
 
-    // Detach zoom from container
     function detach(): ZoomSystem {
-        if (chartContainer) {
-            chartContainer.on(".zoom", null);
-            chartContainer = null;
-        }
+        unbind();
+        chartContainer = null;
         return zoomSystem;
     }
 
     // Transform to specific state
     function transform(selection: d3.Selection<any, any, any, any>, newTransform: d3.ZoomTransform, duration: number = 0): ZoomSystem {
-        if (!zoomBehavior) createZoomBehavior();
-
+        const behavior = createZoomBehavior();
+        // D3's explicit zoom.transform skips the gesture constraint function.
+        const target = limitTranslation(newTransform);
+        selection.interrupt("mintwaterfall-zoom");
         if (duration > 0) {
-            selection.transition().duration(duration).ease(config.ease).call(zoomBehavior!.transform, newTransform);
+            selection.transition("mintwaterfall-zoom").duration(duration).ease(config.ease).call(behavior.transform, target);
         } else {
-            selection.call(zoomBehavior!.transform, newTransform);
+            selection.call(behavior.transform, target);
         }
 
         return zoomSystem;
@@ -298,10 +298,13 @@ export function createZoomSystem(): ZoomSystem {
         const [x0, x1] = bounds.x;
         const [y0, y1] = bounds.y;
 
-        const scale = Math.min(chartWidth / (x1 - x0), chartHeight / (y1 - y0));
+        const fit = Math.min(chartWidth / Math.abs(x1 - x0), chartHeight / Math.abs(y1 - y0));
+        const [minScale, maxScale] = config.scaleExtent;
+        const scale = Math.max(minScale, Math.min(maxScale, fit));
 
         const translateX = chartWidth / 2 - (scale * (x0 + x1)) / 2;
         const translateY = chartHeight / 2 - (scale * (y0 + y1)) / 2;
+        if (!Number.isFinite(translateX) || !Number.isFinite(translateY)) return zoomSystem;
 
         const newTransform = d3.zoomIdentity.translate(translateX, translateY).scale(scale);
 
@@ -318,27 +321,11 @@ export function createZoomSystem(): ZoomSystem {
 
     // Configure zoom system
     function configure(newConfig: Partial<ZoomConfig>): ZoomSystem {
+        // D3 binds touch listeners at attachment time. Rebind to apply changes
+        // and restore D3 defaults when custom filters or wheel deltas are cleared.
+        unbind();
         Object.assign(config, newConfig);
-
-        // Update zoom behavior if it exists
-        if (zoomBehavior) {
-            if (newConfig.scaleExtent) {
-                zoomBehavior.scaleExtent(newConfig.scaleExtent);
-            }
-            if (newConfig.touchable !== undefined) {
-                zoomBehavior.touchable(newConfig.touchable);
-            }
-            if (newConfig.filter !== undefined) {
-                zoomBehavior.filter(newConfig.filter || defaultFilter);
-            }
-            if (newConfig.wheelDelta !== undefined) {
-                if (newConfig.wheelDelta) {
-                    zoomBehavior.wheelDelta(newConfig.wheelDelta);
-                }
-            }
-        }
-
-        updateTranslateExtent();
+        bind();
         return zoomSystem;
     }
 
@@ -360,9 +347,7 @@ export function createZoomSystem(): ZoomSystem {
 
     // Remove event listener
     function off(type: string, callback?: (event: ZoomEventData) => void): ZoomSystem {
-        if (callback) {
-            (listeners as any).on(type, null);
-        } else {
+        if (!callback || (listeners as any).on(type) === callback) {
             (listeners as any).on(type, null);
         }
         return zoomSystem;
