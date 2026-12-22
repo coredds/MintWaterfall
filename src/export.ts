@@ -87,8 +87,8 @@ export type ExportFormat = "svg" | "png" | "pdf" | "json" | "csv";
 export function createExportSystem(): ExportSystem {
     let config: ExportConfig = {
         filename: "waterfall-chart",
-        quality: 1.0,
-        scale: 1,
+        quality: 0.95,
+        scale: 2,
         background: "#ffffff",
         padding: 20,
         includeStyles: true,
@@ -138,7 +138,7 @@ export function createExportSystem(): ExportSystem {
             ctx.fillRect(0, 0, canvas.width, canvas.height);
         }
 
-        const data = serializeSvg(svg, { ...opts, includeStyles: true, background: "transparent" });
+        const data = serializeSvg(svg, { ...opts, background: "transparent" });
         const img = new Image();
         await new Promise<void>((resolve, reject) => {
             img.onload = () => resolve();
@@ -151,7 +151,7 @@ export function createExportSystem(): ExportSystem {
     }
 
     async function exportPNG(chartContainer: ChartContainer, options: PNGExportOptions = {}): Promise<ExportResult> {
-        const opts = { ...config, scale: 2, quality: 0.95, ...options };
+        const opts = { ...config, ...options };
         const { canvas, data } = await renderCanvas(chartContainer, opts);
         const blob = await new Promise<Blob>((resolve, reject) => {
             canvas.toBlob(result => (result ? resolve(result) : reject(new Error("Failed to create PNG blob"))), "image/png", opts.quality);
@@ -165,7 +165,7 @@ export function createExportSystem(): ExportSystem {
     }
 
     async function exportPDF(chartContainer: ChartContainer, options: PDFExportOptions = {}): Promise<ExportResult> {
-        const opts = { ...config, orientation: "landscape", pageFormat: "a4", ...options, scale: 2 };
+        const opts = { ...config, orientation: "landscape", pageFormat: "a4", ...options };
         const JsPDF = resolveJsPDF(opts.jsPDF);
         if (!JsPDF) {
             throw new Error(
@@ -333,14 +333,17 @@ export function createExportSystem(): ExportSystem {
 
     // Helper function to download blob
     function downloadBlob(blob: Blob, filename: string): void {
-        const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
-        link.href = url;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
+        const url = URL.createObjectURL(blob);
+        try {
+            link.href = url;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+        } finally {
+            link.remove();
+            URL.revokeObjectURL(url);
+        }
     }
 
     // Configure export system

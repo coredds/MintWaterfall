@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Milestones disappear when their bar is absent and return when the bar reappears. Invalid milestone values no longer produce malformed SVG positions.
 - Destroying a chart detaches its handlers, disconnects observers and clears the previous export state.
 - PDF image failures reject the export promise. PNG and PDF rendering share a canvas conversion without intermediate object URLs.
+- PNG and PDF exports honor the configured scale and style settings. Per-export options take precedence, and failed downloads release the temporary link and object URL.
 - Experimental hierarchies count leaf values once. Treemaps respect padding and aspect ratio, partitions fit the requested dimensions, and switching partition types removes the previous shapes.
 - Redrawing hierarchies updates colors, distinguishes repeated labels and keeps nodes that return during a fade. Clusters fit the SVG viewport, and empty or zero-weight bubble layouts produce finite coordinates.
 - Standalone drag and hover controls preserve callbacks and bar styling across updates. Grid snapping respects live bounds, and hover zones stop at the midpoint between adjacent bands.
