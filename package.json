@@ -112,7 +112,6 @@
     "husky": "^9.1.7",
     "jest": "^30.0.5",
     "jest-environment-jsdom": "^30.0.5",
-    "jsdom": "^26.1.0",
     "lint-staged": "^16.2.7",
     "prettier": "^3.7.4",
     "rimraf": "^6.1.2",
@@ -143,6 +142,7 @@
     },
     "test-exclude": "^7.0.1",
     "glob": "^14.0.6",
-    "minimatch@>=7": "^11.0.20"
+    "minimatch@>=7": "^11.0.20",
+    "parse5@7": "^8.1.1"
   }
 }
