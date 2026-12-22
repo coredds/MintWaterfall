@@ -110,6 +110,20 @@ function mouse(target: EventTarget, type: string, x: number, y: number) {
 }
 
 describe("dragging bars", () => {
+    test("horizontal dragging accounts for the original band and preserves the value", () => {
+        const { controls, data, bars } = setup();
+        controls.enableDrag({ ...createWaterfallDragBehavior(jest.fn()), axis: "horizontal" });
+        const [first, second] = bars.nodes();
+        mouse(second, "mousedown", 150, 120);
+        mouse(first, "mousemove", 80, 35);
+        mouse(first, "mouseup", 80, 35);
+        expect(second.getAttribute("transform")).toBe("translate(-70, 0)");
+        expect(first.getAttribute("transform")).toBeNull();
+        expect(data[1].value).toBe(-40);
+        expect(Number(second.getAttribute("height"))).toBeCloseTo(40);
+        controls.disableDrag();
+    });
+
     test("live constraints take effect, rounding cannot cross a bound, and the original bar keeps the gesture", () => {
         const { controls, data, bars } = setup();
         const onChange = jest.fn();

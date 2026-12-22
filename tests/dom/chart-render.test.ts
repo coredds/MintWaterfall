@@ -449,6 +449,83 @@ describe("brush and zoom", () => {
     });
 });
 
+describe("scheduled chart updates", () => {
+    const originals = new Map<string, PropertyDescriptor | undefined>();
+
+    function replaceWindowProperty(name: string, value: unknown) {
+        originals.set(name, Object.getOwnPropertyDescriptor(window, name));
+        Object.defineProperty(window, name, { value, writable: true, configurable: true });
+    }
+
+    function zoom(svg: SVGSVGElement) {
+        svg.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, clientX: 120, clientY: 60, view: window, cancelable: true }));
+    }
+
+    beforeEach(() => {
+        jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+        for (const [name, original] of originals) {
+            if (original) Object.defineProperty(window, name, original);
+            else Reflect.deleteProperty(window, name);
+        }
+        originals.clear();
+        jest.useRealTimers();
+    });
+
+    test("wheel bursts render once and retain the responsive container until destroy", () => {
+        const observe = jest.fn();
+        const disconnect = jest.fn();
+        let resize: (width: number) => void;
+        replaceWindowProperty(
+            "ResizeObserver",
+            jest.fn(callback => {
+                resize = width => callback([{ contentRect: { width } }]);
+                return { observe, disconnect };
+            })
+        );
+
+        const update = jest.fn();
+        const { el, svg, chart } = render(PL, c => c.enableZoom(true).responsive(true).on("chartUpdate", update));
+        expect(observe).toHaveBeenCalledWith(el);
+        update.mockClear();
+        zoom(svg);
+        zoom(svg);
+        expect(update).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(20);
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(d3.zoomTransform(svg).k).toBeGreaterThan(1);
+        expect(disconnect).not.toHaveBeenCalled();
+
+        Object.defineProperty(el, "clientWidth", { value: 720 });
+        resize!(680);
+        resize!(720);
+        jest.advanceTimersByTime(20);
+        expect(svg.getAttribute("width")).toBe("720");
+        expect(update).toHaveBeenCalledTimes(2);
+        expect(observe).toHaveBeenCalledTimes(1);
+
+        resize!(760);
+        zoom(svg);
+        chart.destroy();
+        jest.advanceTimersByTime(200);
+        expect(disconnect).toHaveBeenCalledTimes(1);
+        expect(update).toHaveBeenCalledTimes(2);
+    });
+
+    test("destroy cancels the timer used when animation frames are unavailable", () => {
+        replaceWindowProperty("requestAnimationFrame", undefined);
+        replaceWindowProperty("cancelAnimationFrame", undefined);
+        const update = jest.fn();
+        const { svg, chart } = render(PL, c => c.enableZoom(true).on("chartUpdate", update));
+        zoom(svg);
+        chart.destroy();
+        jest.advanceTimersByTime(200);
+        expect(update).toHaveBeenCalledTimes(1);
+    });
+});
+
 describe("export", () => {
     beforeAll(() => {
         (URL as any).createObjectURL = jest.fn(() => "blob:mock");

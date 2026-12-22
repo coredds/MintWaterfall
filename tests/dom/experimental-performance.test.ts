@@ -83,6 +83,10 @@ describe("rendering large datasets", () => {
         }
     });
 
+    test("rejects an unknown sampling strategy before processing any data", () => {
+        expect(() => system.createDataSampler("other" as any)).toThrow("Unknown sampling strategy: other");
+    });
+
     test("sampling respects the budget and leaves the input order untouched", () => {
         expect(system.optimizeDataForRendering(data, 0)).toEqual([]);
         expect(system.optimizeDataForRendering(data, -1)).toEqual([]);

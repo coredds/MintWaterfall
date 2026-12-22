@@ -122,6 +122,25 @@ describe("standalone zoom", () => {
         expect(host.select(".chart-group").attr("transform")).toBe(d3.zoomIdentity.toString());
     });
 
+    test("an immediate reset interrupts an animated transform without cancelling other transitions", () => {
+        const host = viewport();
+        const zoom = createZoomSystem().attach(host);
+        const node = host.node()!;
+        host.transition("other").duration(1000);
+        try {
+            zoom.transform(host, d3.zoomIdentity.scale(3), 1000);
+            d3.timerFlush();
+            expect(d3.active(node, "mintwaterfall-zoom")).not.toBeNull();
+            zoom.reset(0);
+            expect(d3.active(node, "mintwaterfall-zoom")).toBeNull();
+            expect(d3.active(node, "other")).not.toBeNull();
+            expect(d3.zoomTransform(node)).toEqual(d3.zoomIdentity);
+        } finally {
+            zoom.detach();
+            host.interrupt("other");
+        }
+    });
+
     test("removing a previous listener leaves its replacement active", () => {
         const host = viewport();
         const first = jest.fn();
